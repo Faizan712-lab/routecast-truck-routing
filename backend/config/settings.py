@@ -24,6 +24,8 @@ if not SECRET_KEY:
 ALLOWED_HOSTS = env_list("ALLOWED_HOSTS", "localhost,127.0.0.1")
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
 MAPBOX_ACCESS_TOKEN = os.getenv("MAPBOX_ACCESS_TOKEN", "")
+# Use a Nominatim instance that permits autocomplete.
+NOMINATIM_SEARCH_URL = os.getenv("NOMINATIM_SEARCH_URL", "")
 
 INSTALLED_APPS = [
     "django.contrib.auth",

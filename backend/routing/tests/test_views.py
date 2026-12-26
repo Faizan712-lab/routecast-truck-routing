@@ -1,0 +1,229 @@
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import pytest
+from django.core.cache import cache
+from django.test import Client, override_settings
+
+from routing.services import weather
+from routing.services.providers import ProviderError
+
+START = datetime(2026, 1, 1, tzinfo=UTC)
+BODY = {
+    "origin": {"lat": 40, "lng": -105, "label": "Denver"},
+    "destination": {"lat": 41, "lng": -96, "label": "Omaha"},
+    "load_weight_lbs": 42000,
+    "departure_time": START.isoformat(),
+    "sample_interval_miles": 25,
+}
+URL = "/api/routes/analyze/"
+
+
+@pytest.fixture(autouse=True)
+def prepare_services(settings: Any, tmp_path: Path) -> None:
+    settings.STATIC_ROOT = tmp_path
+    cache.clear()
+
+
+def response(data: object, status: int = 200) -> httpx.Response:
+    return httpx.Response(
+        status, json=data, request=httpx.Request("GET", "https://example.com")
+    )
+
+
+def route(lat: float) -> dict:
+    return {
+        "distance": 870000,
+        "duration": 33000,
+        "legs": [{"steps": [{"distance": 870000, "duration": 33000}]}],
+        "geometry": {
+            "type": "LineString",
+            "coordinates": [[-105, 40], [-100, lat], [-96, 41]],
+        },
+    }
+
+
+def forecast() -> dict:
+    return {
+        "hourly_units": {
+            "wind_speed_10m": "km/h",
+            "rain": "mm",
+            "showers": "inch",
+            "snowfall": "cm",
+        },
+        "hourly": {
+            "time": ["2026-01-01T00:00", "2026-01-01T01:00"],
+            "wind_speed_10m": [10, 20],
+            "rain": [25.4, 0],
+            "showers": [0.3, 0],
+            "snowfall": [2.54, 0],
+        },
+    }
+
+
+def fake_get(url: str, params: dict) -> httpx.Response:
+    if "open-meteo" in url:
+        n = len(params["latitude"].split(","))
+        assert (
+            1 <= n <= 50
+            and params["forecast_days"] == 7
+            and params["timezone"] == "UTC"
+        )
+        return response([forecast()] * n if n > 1 else forecast())
+    return response({"routes": [route(40), route(42), route(39)]})
+
+
+@pytest.mark.parametrize("scenario", ["live", "storm_demo"])
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+def test_analyze(client: Client, scenario: str) -> None:
+    with patch.object(httpx.Client, "get", side_effect=fake_get) as get:
+        body = BODY if scenario == "live" else {**BODY, "scenario": scenario}
+        r = client.post(URL, body, content_type="application/json")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["scenario"] == scenario
+        assert data["forecast_clamped"] == (scenario == "live")
+        assert data["recommended_route_id"] == data["routes"][0]["id"]
+        assert len(data["routes"]) == 3
+        assert data["routes"][0]["checkpoints"][0]["eta"] == "2026-01-01T00:00:00Z"
+        assert data["heatmap"]["hours"] == list(range(48))
+        assert len(data["heatmap"]["timestamps"]) == 48
+        assert 1 <= len(data["heatmap"]["points"]) <= 80
+        for p in data["heatmap"]["points"]:
+            for field in ("wind_mph", "rain_in_hr", "snow_in_hr", "risk"):
+                assert len(p[field]) == 48
+        if scenario == "storm_demo":
+            assert get.call_count == 1
+            assert max(max(p["risk"]) for p in data["heatmap"]["points"]) == 4
+            assert any(len(set(p["risk"])) > 1 for p in data["heatmap"]["points"])
+            for load, expected in [
+                (30000, "route-1"),
+                (30001, "route-2"),
+                (40000, "route-2"),
+                (40001, "route-3"),
+            ]:
+                result = client.post(
+                    URL,
+                    {**body, "load_weight_lbs": load},
+                    content_type="application/json",
+                )
+                assert result.json()["recommended_route_id"] == expected
+            assert get.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("load_weight_lbs", -1),
+        ("load_weight_lbs", 120001),
+        ("load_weight_lbs", "nan"),
+        ("sample_interval_miles", 12),
+        ("departure_time", "invalid"),
+        ("scenario", "fake"),
+        ("origin", {**BODY["origin"], "lat": 91}),
+        ("destination", BODY["origin"]),
+        ("origin", {}),
+        ("destination", {**BODY["destination"], "lng": 181}),
+    ],
+)
+def test_validation(client: Client, field: str, value: object) -> None:
+    with patch.object(httpx.Client, "get", side_effect=AssertionError):
+        r = client.post(URL, {**BODY, field: value}, content_type="application/json")
+        assert r.status_code == 400 and field in r.json()
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="test")
+def test_fallback_waypoints_and_cache(client: Client) -> None:
+    replies = [
+        response({}, 401),
+        response({"routes": [route(40), route(40.001)]}),
+        response({"routes": [route(42)]}),
+        response({"routes": [route(39)]}),
+    ]
+    with patch.object(httpx.Client, "get", side_effect=replies) as get:
+        for _ in range(2):
+            r = client.post(
+                URL, {**BODY, "scenario": "storm_demo"}, content_type="application/json"
+            )
+            assert r.status_code == 200
+        assert get.call_count == 4
+        assert get.call_args_list[0].kwargs["params"]["alternatives"] == "true"
+        assert get.call_args_list[1].kwargs["params"]["alternatives"] == "3"
+        assert get.call_args_list[2].args[0].count(";") == 2
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+def test_upstream_errors(client: Client) -> None:
+    with patch.object(
+        httpx.Client, "get", return_value=response({"routes": [route(40)]})
+    ):
+        r = client.post(URL, BODY, content_type="application/json")
+        assert r.status_code == 502 and "detail" in r.json()
+    with patch.object(httpx.Client, "get", side_effect=httpx.ReadTimeout("timeout")):
+        r = client.post(URL, BODY, content_type="application/json")
+        assert r.status_code == 503 and "detail" in r.json()
+
+
+@override_settings(NOMINATIM_SEARCH_URL="https://example.org/search")
+@pytest.mark.parametrize("fallback", [True, False])
+def test_geocode(client: Client, fallback: bool) -> None:
+    photon = {
+        "features": [
+            {"properties": {"name": "Denver"}, "geometry": {"coordinates": [-105, 40]}}
+        ]
+    }
+    replies = (
+        [
+            httpx.ReadTimeout("timeout"),
+            response([{"display_name": "Denver", "lat": "40", "lon": "-105"}]),
+        ]
+        if fallback
+        else [response(photon)]
+    )
+    with patch.object(httpx.Client, "get", side_effect=replies) as get:
+        assert client.get("/api/geocode/?q=").status_code == 400
+        for _ in range(2):
+            assert client.get("/api/geocode/?q=Denver").json() == [
+                {"label": "Denver", "lat": 40, "lng": -105}
+            ]
+        assert get.call_count == len(replies)
+        assert get.call_args_list[0].kwargs["params"]["limit"] == 5
+
+
+def test_weather_batch_units_cache_and_clamp() -> None:
+    points = [{"lat": i + 0.001, "lng": 30.0} for i in range(51)]
+    with patch.object(httpx.Client, "get", side_effect=fake_get) as get:
+        series = weather.forecasts(points)
+        assert get.call_count == 2 and len(series) == 51
+        assert weather.forecasts([{"lat": 0.002, "lng": 30.0}]) == series[:1]
+        assert get.call_count == 2
+    first = weather.at_time(series[0], START + timedelta(minutes=29))
+    assert first["wind_mph"] == pytest.approx(6.21371)
+    assert first["rain_in_hr"] == pytest.approx(1.3)
+    assert first["snow_in_hr"] == pytest.approx(1)
+    assert weather.at_time(series[0], START + timedelta(minutes=31))[
+        "wind_mph"
+    ] == pytest.approx(12.42742)
+    assert weather.at_time(series[0], START + timedelta(days=9))["forecast_clamped"]
+
+
+def test_weather_retries_and_bad_units() -> None:
+    data = forecast()
+    data["hourly_units"]["wind_speed_10m"] = "m/s"
+    with (
+        patch("routing.services.providers.time.sleep"),
+        patch.object(
+            httpx.Client, "get", side_effect=[response({}, 503), response(data)]
+        ),
+    ):
+        series = weather.forecasts([{"lat": 1, "lng": 2}])
+        assert series[0][1][0][0] == pytest.approx(22.3694)
+    data["hourly_units"]["rain"] = "unknown"
+    with (
+        patch.object(httpx.Client, "get", return_value=response(data)),
+        pytest.raises(ProviderError),
+    ):
+        weather.forecasts([{"lat": 2, "lng": 2}])
