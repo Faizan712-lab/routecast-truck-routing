@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import IntEnum
-from math import fsum, isfinite
+from math import floor, fsum, isfinite
 from typing import NamedTuple
 
 
@@ -179,6 +179,18 @@ def summarize_route(
     )
 
 
+def _label(route_id: str) -> str:
+    prefix, _, number = route_id.partition("-")
+    return f"Route {number}" if prefix == "route" and number.isdigit() else route_id
+
+
+def _duration(seconds: float, precise: bool = False) -> str:
+    minutes = floor(seconds / 60) if precise else floor(seconds / 60 + 0.5)
+    hours, minutes_part = divmod(minutes, 60)
+    label = f"{hours}h {minutes_part:02d}m"
+    return f"{label} {seconds % 60:g}s" if precise else label
+
+
 def rank_routes(routes: Iterable[RouteSummary]) -> Ranking:
     """Compare the first two sorted routes using the same key as the sort."""
     ranked = sorted(routes, key=lambda route: route.ranking_key)
@@ -190,29 +202,34 @@ def rank_routes(routes: Iterable[RouteSummary]) -> Ranking:
     if winner.no_travel_miles > 0:
         warning = "Safety warning! All routes include No Travel miles. Do not travel. "
 
+    name = _label(winner.route_id)
     if len(ranked) == 1:
-        return Ranking(ranked, warning + f"{winner.route_id} is the only route.")
+        return Ranking(ranked, warning + f"{name} is the only route.")
 
     runner_up = ranked[1]
+    other = _label(runner_up.route_id)
     criteria = (
         "fewer No Travel miles",
         "fewer Severe miles",
         "fewer High miles",
-        "lower average risk (rounded to 4 decimals)",
-        "shorter duration in seconds",
+        "lower average risk",
+        "a shorter drive",
     )
     for criterion, first, second in zip(
         criteria, winner.ranking_key, runner_up.ranking_key, strict=True
     ):
         if first != second:
-            reason = (
-                f"{winner.route_id} ranks ahead of {runner_up.route_id} with "
-                f"{criterion} ({first} vs {second})."
-            )
+            if criterion == criteria[-1]:
+                precise = _duration(first) == _duration(second)
+                comparison = (
+                    f"{_duration(first, precise)} vs {_duration(second, precise)}"
+                )
+            else:
+                comparison = f"{first:g} vs {second:g}"
+            reason = f"{name} ranks ahead of {other} with {criterion} ({comparison})."
             return Ranking(ranked, warning + reason)
 
     return Ranking(
         ranked,
-        warning + f"{winner.route_id} and {runner_up.route_id} tie on all criteria. "
-        "Input order retained.",
+        warning + f"{name} and {other} tie on all criteria. Input order retained.",
     )

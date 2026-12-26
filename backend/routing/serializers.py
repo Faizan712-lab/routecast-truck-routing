@@ -3,6 +3,8 @@ from math import isfinite
 
 from rest_framework import serializers
 
+from .services.sampler import haversine
+
 
 class FiniteFloat(serializers.FloatField):
     def to_internal_value(self, data: object) -> float:
@@ -32,9 +34,11 @@ class AnalyzeRouteSerializer(serializers.Serializer):
 
     def validate(self, attrs: dict) -> dict:
         a, b = attrs["origin"], attrs["destination"]
-        if (a["lat"], a["lng"]) == (b["lat"], b["lng"]):
+        if haversine([a["lng"], a["lat"]], [b["lng"], b["lat"]]) < 0.5:
             raise serializers.ValidationError(
-                {"destination": "Choose a different destination."}
+                {
+                    "destination": "Choose a destination at least 0.5 miles from the origin."
+                }
             )
         if attrs["departure_time"].year >= 9999:
             raise serializers.ValidationError({"departure_time": "Date out of range."})

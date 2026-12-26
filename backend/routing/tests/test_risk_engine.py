@@ -231,7 +231,15 @@ def test_duration_breaks_rounded_average_tie() -> None:
     assert faster.avg_risk > slower.avg_risk
     ranked, reason = rank_routes([slower, faster])
     assert ranked == [faster, slower]
-    assert "shorter duration in seconds (99 vs 100)" in reason
+    assert "a shorter drive (0h 01m 39s vs 0h 01m 40s)" in reason
+
+
+def test_driver_facing_recommendation() -> None:
+    first = route("route-1", 33261, (0, 0, 0, 0, 1))
+    second = route("route-2", 38008.8, (0, 0, 0, 0, 1))
+    assert rank_routes([second, first]).recommendation_reason == (
+        "Route 1 ranks ahead of Route 2 with a shorter drive (9h 14m vs 10h 33m)."
+    )
 
 
 def test_all_no_travel() -> None:

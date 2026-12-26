@@ -1,4 +1,6 @@
-from math import isfinite, pi
+import re
+from itertools import pairwise
+from math import cos, isfinite, pi
 
 import httpx
 from django.conf import settings
@@ -24,6 +26,35 @@ def _timing(item: dict) -> dict:
     return {"distance_miles": miles, "duration_seconds": seconds}
 
 
+def _has_spur(line: list[Point], lengths: list[float]) -> bool:
+    """Detect reversals and loops even when a via stop splits the maneuver."""
+    visited = {(round(line[0][0], 5), round(line[0][1], 5)): 0.0}
+    previous = None
+    for i, (a, b) in enumerate(pairwise(line), 1):
+        if a == b:
+            continue
+        # Rejoining the same junction after a substantial detour is a loop.
+        junction = (round(b[0], 5), round(b[1], 5))
+        if junction in visited and lengths[i] - visited[junction] > 0.1:
+            return True
+        visited[junction] = lengths[i]
+        heading = bearing(a, b)
+        if previous is not None and cos(heading - previous) < -0.99:
+            return True
+        previous = heading
+    return False
+
+
+def _summary(legs: list[dict]) -> str:
+    names = []
+    for leg in legs:
+        for part in (leg.get("summary") or "").split(","):
+            name = re.sub(r"^(I|US) (\d+)", r"\1-\2", part.strip())
+            if name and name not in names:
+                names.append(name)
+    return " / ".join(names)
+
+
 def _normalize(raw: dict) -> tuple[dict, Point]:
     timing = _timing(raw)
     geometry = raw["geometry"]
@@ -32,11 +63,18 @@ def _normalize(raw: dict) -> tuple[dict, Point]:
     line = geometry["coordinates"]
     if any(not (-180 <= x <= 180 and -90 <= y <= 90) for x, y in line):
         raise ValueError
+    legs = raw.get("legs", [])
     lengths = cumulative(line)
     if not lengths[-1]:
         raise ValueError
+    if _has_spur(line, lengths) or any(
+        step.get("maneuver", {}).get("modifier") == "uturn"
+        for leg in legs
+        for step in (leg.get("steps") or [])
+    ):
+        raise ValueError("Route doubles back")
     segments = []
-    for leg in raw.get("legs", []):
+    for leg in legs:
         try:
             segments.extend([_timing(s) for s in leg.get("steps") or [leg]])
         except INVALID_DATA:
@@ -67,26 +105,32 @@ def _request(client: httpx.Client, points: list[Point], token: str) -> list:
 def get_routes(origin: dict, destination: dict) -> list[dict]:
     a, b = [[p["lng"], p["lat"]] for p in (origin, destination)]
     token = settings.MAPBOX_ACCESS_TOKEN
-    cache_key = key("directions", (a, b, bool(token)))
+    cache_key = key("directions-v2", (a, b, bool(token)))
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
     miles = haversine(a, b)
-    center = move(a, bearing(a, b), miles / 2)
-    offset = max(15, min(60, miles * 0.12))
     paths = [[a, b]]
-    for scale in (1, 0.7, 1.4):
-        for sign in (-1, 1):
-            waypoint = move(
-                center,
-                bearing(center, b) + sign * pi / 2,
-                max(15, min(60, offset * scale)),
-            )
-            path = [a, waypoint, b]
-            if path not in paths:
-                paths.append(path)
+    for fraction, offset in (
+        (0.35, 0.18),
+        (0.65, -0.18),
+        (0.35, -0.28),
+        (0.65, 0.28),
+        (0.5, -0.38),
+        (0.5, 0.38),
+        (0.65, -0.12),
+        (0.35, 0.12),
+    ):
+        center = move(a, bearing(a, b), miles * fraction)
+        waypoint = move(
+            center,
+            bearing(center, b) + (pi / 2 if offset > 0 else -pi / 2),
+            min(220, miles * abs(offset)),
+        )
+        paths.append([a, waypoint, b])
     routes: list[dict] = []
     midpoints: list[Point] = []
+    footprints: list[set[tuple[float, float]]] = []
     failure = ProviderError("Could not find three distinct driving routes.")
     with httpx.Client(
         timeout=12, headers={"User-Agent": "WeatherAwareTruckRouting/1.0"}
@@ -102,6 +146,7 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
                 for candidate in candidates:
                     try:
                         route, midpoint = _normalize(candidate)
+                        summary = _summary(candidate.get("legs", []))
                     except INVALID_DATA:
                         continue
                     if any(
@@ -111,10 +156,22 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
                         for old, mid in zip(routes, midpoints, strict=True)
                     ):
                         continue
+                    # Ignore shared endpoints and compare the interior road geometry.
+                    footprint = {
+                        (round(x, 5), round(y, 5))
+                        for x, y in route["coordinates"][1:-1]
+                    }
+                    if footprint and any(
+                        len(old & footprint) > 0.70 * len(footprint)
+                        for old in footprints
+                    ):
+                        continue
                     number = len(routes) + 1
-                    routes.append(
-                        {**route, "id": f"route-{number}", "name": f"Route {number}"}
-                    )
+                    name = f"Route {number}"
+                    if summary:
+                        name += f" · {summary}"
+                    routes.append({**route, "id": f"route-{number}", "name": name})
+                    footprints.append(footprint)
                     midpoints.append(midpoint)
                     if number == 3:
                         cache.set(cache_key, routes, 900)

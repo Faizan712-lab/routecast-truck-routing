@@ -1,13 +1,17 @@
 export const miles = (n: number) =>
   n.toLocaleString('en-US', { maximumFractionDigits: 1 })
-export function duration(seconds: number) {
-  const minutes = Math.round(seconds / 60)
-  return (
+export function duration(seconds: number, precise = false) {
+  const minutes = precise
+    ? Math.floor(seconds / 60)
+    : Math.floor(seconds / 60 + 0.5)
+  const label =
     Math.floor(minutes / 60) +
     'h ' +
     String(minutes % 60).padStart(2, '0') +
     'm'
-  )
+  return precise
+    ? label + ' ' + Number((seconds % 60).toPrecision(6)) + 's'
+    : label
 }
 export function timestamp(iso: string, utc = false) {
   return new Date(iso).toLocaleString('en-US', {

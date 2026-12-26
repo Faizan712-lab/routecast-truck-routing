@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from math import isfinite
 
 import httpx
@@ -8,16 +9,21 @@ from .providers import INVALID_DATA, ProviderError, get_json, key
 
 FIELDS = ("wind_speed_10m", "rain", "showers", "snowfall")
 WIND = {"mph": 1, "mp/h": 1, "km/h": 0.621371, "kmh": 0.621371, "m/s": 2.23694}
-PRECIP = {"inch": 1, "in": 1, "inches": 1, "mm": 1 / 25.4, "cm": 1 / 2.54}
+PRECIP = {
+    "inch": Decimal(1),
+    "in": Decimal(1),
+    "inches": Decimal(1),
+    "mm": Decimal("25.4"),
+    "cm": Decimal("2.54"),
+}
 Forecast = tuple[datetime, list[tuple[float, float, float]]]
 
 
 def _normalize(data: dict) -> Forecast:
     units = data["hourly_units"]
     hourly = data["hourly"]
-    factors = [
-        (WIND if k == FIELDS[0] else PRECIP)[units[k].strip().lower()] for k in FIELDS
-    ]
+    wind_factor = WIND[units["wind_speed_10m"].strip().lower()]
+    divisors = [PRECIP[units[k].strip().lower()] for k in FIELDS[1:]]
     slots = []
     for i, timestamp in enumerate(hourly["time"]):
         dt = datetime.fromisoformat(timestamp)
@@ -27,14 +33,18 @@ def _normalize(data: dict) -> Forecast:
             start = dt
         elif (dt - start).total_seconds() != i * 3600:
             raise ValueError
-        values = [
-            float(hourly[k][i]) * factor
-            for k, factor in zip(FIELDS, factors, strict=True)
-        ]
-        if not all(isfinite(v) and v >= 0 for v in values):
+        wind = float(hourly["wind_speed_10m"][i]) * wind_factor
+        # Add the converted liquid components before rounding to binary floats.
+        # For example, 2.54 mm + 0.381 cm must remain exactly at the 0.25 cutoff.
+        rain, showers, snow = (
+            Decimal(str(hourly[k][i])) / divisor
+            for k, divisor in zip(FIELDS[1:], divisors, strict=True)
+        )
+        if not all(
+            isfinite(v) and v >= 0 for v in (wind, rain, showers, snow, rain + showers)
+        ):
             raise ValueError
-        wind, rain, showers, snow = values
-        slots.append((wind, rain + showers, snow))
+        slots.append((wind, float(rain + showers), float(snow)))
     if not slots:
         raise ValueError
     return start, slots
@@ -68,7 +78,7 @@ def forecasts(points: list[dict]) -> list[Forecast]:
                         keys[loc]: _normalize(row)
                         for loc, row in zip(batch, rows, strict=True)
                     }
-                except INVALID_DATA as exc:
+                except (InvalidOperation, *INVALID_DATA) as exc:
                     raise ProviderError(
                         "Incomplete forecast or unsupported weather units."
                     ) from exc

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import maplibregl, { type Map as GLMap, type MapMouseEvent } from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
@@ -37,21 +37,31 @@ function fit(
   duration = 750,
 ) {
   const bounds = new maplibregl.LngLatBounds()
-  if (routes)
+  if (routes) {
     for (const route of routes)
       for (const p of route.coordinates) bounds.extend(p)
-  else
-    for (const place of [origin, destination])
-      if (place) bounds.extend([place.lng, place.lat])
+  }
+  for (const place of [origin, destination])
+    if (place) bounds.extend([place.lng, place.lat])
   if (bounds.isEmpty()) return
   const { clientWidth: w, clientHeight: h } = map.getContainer()
-  const side = Math.min(w * 0.17, 105)
+  // Fit the snapped roads and the original labels inside the unobstructed area.
+  const area = map.getContainer().parentElement!
+  const legend = area.querySelector<HTMLElement>('.legend')
+  const dock = area.querySelector<HTMLElement>('.dock')
+  const compact = window.matchMedia(
+    '(max-width:980px),(max-height:635px)',
+  ).matches
+  const side = Math.min(w * 0.24, 90)
+  const bottom = dock ? h - dock.offsetTop + 22 : 52
+  const top =
+    compact && legend ? legend.offsetTop + legend.offsetHeight + 55 : 78
   map.fitBounds(bounds, {
     padding: {
-      left: side,
-      right: w > 740 ? 155 : side,
-      top: h * 0.19,
-      bottom: routes ? Math.min(220, h * 0.36) : h * 0.15,
+      left: compact ? side : side + 55,
+      right: compact ? side : side + (legend?.offsetWidth ?? 136) + 30,
+      top: Math.min(top, h * 0.35),
+      bottom: Math.min(bottom, h * 0.52),
     },
     duration,
     maxZoom: 11,
@@ -100,6 +110,7 @@ export default function RouteMap(props: Props) {
     index: number
     node: HTMLDivElement
     instance: maplibregl.Popup
+    analysis: HeatmapData
   }>()
   useEffect(() => {
     current.current = props
@@ -129,13 +140,11 @@ export default function RouteMap(props: Props) {
         const timer = setTimeout(() => {
           if (!instance.getLayer('heat')) useRaster()
         }, 12000)
-        instance.on('error', (e) => {
+        instance.on('error', () => {
           if (!fallback && (!instance.getLayer('heat') || ++errors >= 3))
             useRaster()
           else if (fallback && ++errors > 5)
             setNotice('Basemap unavailable. Check your connection.')
-          if (import.meta.env.DEV)
-            console.debug('Map resource:', e.error.message)
         })
         instance.on('style.load', () => {
           clearTimeout(timer)
@@ -163,7 +172,7 @@ export default function RouteMap(props: Props) {
   useEffect(() => {
     if (!map) return
     const click = (e: MapMouseEvent) => {
-      if (!map.getLayer('hit')) return
+      if (!heatmap || !map.getLayer('hit')) return
       const [feature] = map.queryRenderedFeatures(e.point, {
         layers: ['active-points', 'points', 'hit'],
       })
@@ -185,7 +194,7 @@ export default function RouteMap(props: Props) {
       instance.on('close', () =>
         setPopup((old) => (old?.instance === instance ? undefined : old)),
       )
-      setPopup({ route, index, node, instance })
+      setPopup({ route, index, node, instance, analysis: heatmap })
     }
     const hover = (e: MapMouseEvent) => {
       if (map.getLayer('hit'))
@@ -201,7 +210,7 @@ export default function RouteMap(props: Props) {
       map.off('click', click)
       map.off('mousemove', hover)
     }
-  }, [map, select, popup])
+  }, [map, select, popup, heatmap])
   useEffect(() => {
     if (!map) return
     drawRoutes(map, routes ?? [])
@@ -215,11 +224,16 @@ export default function RouteMap(props: Props) {
     endpoints(map, [origin, destination], !heatmap)
     fit(map, current.current, heatmap ? 750 : 0)
   }, [map, heatmap, origin, destination])
-  useEffect(() => {
-    if (popup && (popup.route !== selected || !routes)) popup.instance.remove()
-  }, [popup, selected, routes])
+  useLayoutEffect(() => {
+    if (
+      popup &&
+      (popup.route !== selected || popup.analysis !== heatmap || !map)
+    )
+      popup.instance.remove()
+  }, [popup, selected, heatmap, map])
   const route = routes?.find((r) => r.id === popup?.route)
-  const point = popup && route?.checkpoints[popup.index]
+  const point =
+    popup && popup.analysis === heatmap && route?.checkpoints[popup.index]
   return (
     <section className="map-area" aria-label="Route map">
       <div ref={root} className="map-canvas" />

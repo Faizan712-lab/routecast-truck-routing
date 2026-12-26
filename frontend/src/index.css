@@ -542,15 +542,30 @@ i {
   font-weight: 580;
   font-size: 11px;
 }
+.forecast-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  background: #edf5fb;
+  color: #31526b;
+  padding: 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.highways {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #52677a;
+  overflow-wrap: anywhere;
+}
 .gradient {
   height: 6px;
   border-radius: 6px;
   margin: 6px 0 2px;
   background: linear-gradient(
     90deg,
-    #eaf8ff,
-    #72c7ed,
-    #36bf99,
+    #fffbee,
     #facc15,
     #f97316,
     #dc2626,

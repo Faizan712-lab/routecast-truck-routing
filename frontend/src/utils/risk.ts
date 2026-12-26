@@ -5,6 +5,7 @@ import type {
   RouteSummary,
   AnalyzeRouteResponse,
 } from '../types/routing'
+import { duration } from './format'
 
 export const labels = [
   'Low',
@@ -101,10 +102,10 @@ const criteria = [
   'fewer No Travel miles',
   'fewer Severe miles',
   'fewer High miles',
-  'lower average risk (rounded to 4 decimals)',
-  'shorter duration in seconds',
+  'lower average risk',
+  'a shorter drive',
 ]
-const value = (n: number) => (Number.isInteger(n) ? n.toFixed(1) : String(n))
+const label = (id: string) => id.replace(/^route-(\d+)$/, 'Route $1')
 
 export function rankRoutes(data: AnalyzeRouteResponse, weight: number) {
   // Provider order is the stable tiebreak for exact ties, independent of the initial load.
@@ -122,22 +123,15 @@ export function rankRoutes(data: AnalyzeRouteResponse, weight: number) {
     y = key(runner)
   const i = x.findIndex((n, j) => n !== y[j])
   const unsafe = winner.summary.no_travel_miles > 0
-  const reason =
-    i === -1
-      ? winner.id +
-        ' and ' +
-        runner.id +
-        ' tie on all criteria. Input order retained.'
-      : winner.id +
-        ' ranks ahead of ' +
-        runner.id +
-        ' with ' +
-        criteria[i] +
-        ' (' +
-        value(x[i]!) +
-        ' vs ' +
-        value(y[i]!) +
-        ').'
+  const name = label(winner.id),
+    other = label(runner.id)
+  let reason = `${name} and ${other} tie on all criteria. Input order retained.`
+  if (i !== -1) {
+    const precise = i === 4 && duration(x[i]!) === duration(y[i]!)
+    const value = (n: number) =>
+      i === 4 ? duration(n, precise) : Number(n.toPrecision(6))
+    reason = `${name} ranks ahead of ${other} with ${criteria[i]} (${value(x[i]!)} vs ${value(y[i]!)}).`
+  }
   return {
     routes,
     winner,

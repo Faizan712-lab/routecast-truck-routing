@@ -1,4 +1,4 @@
-import { Check, TriangleAlert } from 'lucide-react'
+import { Check, Info, TriangleAlert } from 'lucide-react'
 import { colors, buckets, labels, rankRoutes } from '../utils/risk'
 import { duration, miles } from '../utils/format'
 import type { RiskLevel } from '../types/routing'
@@ -30,15 +30,17 @@ export function Results({
         {unsafe ? <TriangleAlert size={18} /> : <Check size={18} />}
         <div>
           <strong>
-            {unsafe ? 'Do not travel' : winner.name + ' recommended'}
+            {unsafe
+              ? 'Do not travel'
+              : winner.name.split(' · ')[0] + ' recommended'}
           </strong>
           <p>{reason}</p>
         </div>
       </div>
       {clamped && (
-        <p className="warning">
-          Outside the forecast window. Some times use the nearest available
-          forecast.
+        <p className="forecast-note" role="status">
+          <Info size={16} /> Some times fall outside the 7-day forecast. They
+          use the nearest available hour.
         </p>
       )}
       <div className="section-title">
@@ -55,7 +57,7 @@ export function Results({
         >
           <div className="flex items-center gap-2">
             <span className="rank">#{i + 1}</span>
-            <strong>{r.name}</strong>
+            <strong>{r.name.split(' · ')[0]}</strong>
             {i === 0 && !unsafe && (
               <span className="recommended">Recommended</span>
             )}
@@ -63,6 +65,9 @@ export function Results({
               <Badge risk={r.summary.max_risk} />
             </span>
           </div>
+          {r.name.includes(' · ') && (
+            <p className="highways">{r.name.split(' · ')[1]}</p>
+          )}
           <div className="stats">
             <span>{miles(r.distance_miles)} mi</span>
             <span>{duration(r.duration_seconds)}</span>

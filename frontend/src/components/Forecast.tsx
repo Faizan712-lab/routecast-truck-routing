@@ -4,7 +4,7 @@ import type { Map as GLMap } from 'maplibre-gl'
 import type { HeatmapData } from '../types/routing'
 import { colors, evaluate, labels } from '../utils/risk'
 import { timestamp } from '../utils/format'
-import { update } from '../map/layers'
+import { heatLayers, update } from '../map/layers'
 
 const metrics = ['Combined Risk', 'Wind (mph)', 'Rain (in/hr)', 'Snow (in/hr)']
 const maximum = ['4', '55 mph', '1 in/hr', '3 in/hr']
@@ -51,7 +51,7 @@ export function Forecast({
   const [fast, setFast] = useState(false)
   const [metric, setMetric] = useState(0)
   const [visible, setVisible] = useState(true)
-  const [opacity, setOpacity] = useState(55)
+  const [opacity, setOpacity] = useState(72)
   useEffect(() => {
     if (!playing) return
     const timer = setInterval(
@@ -83,12 +83,10 @@ export function Forecast({
     )
   }, [map, data, weight, metric, hour])
   useEffect(() => {
-    if (map.getLayer('heat'))
-      map.setPaintProperty(
-        'heat',
-        'heatmap-opacity',
-        visible ? opacity / 100 : 0,
-      )
+    for (const id of heatLayers) {
+      if (map.getLayer(id))
+        map.setPaintProperty(id, 'heatmap-opacity', visible ? opacity / 100 : 0)
+    }
   }, [visible, opacity, map])
   return (
     <>

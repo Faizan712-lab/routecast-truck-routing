@@ -9,6 +9,15 @@ from routing.services.sampler import haversine, move, sample_route
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
 
+def test_four_mile_trip_has_only_endpoints() -> None:
+    a = [-105, 40]
+    b = move(a, 0, 4)
+    points = sample_route([a, b], 4, 480, START, 10)
+    assert [p["distance_miles"] for p in points] == [0, 4]
+    assert [p["segment_miles"] for p in points] == [4, 0]
+    assert [p["eta"] for p in points] == [START, START + timedelta(minutes=8)]
+
+
 @pytest.mark.parametrize("interval", [10, 25, 50])
 @pytest.mark.parametrize("miles", [4, 100, 103.75])
 def test_spacing_and_conservation(interval: int, miles: float) -> None:

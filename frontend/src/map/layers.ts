@@ -35,6 +35,8 @@ export function update(
     ?.setData({ type: 'FeatureCollection', features })
 }
 
+export const heatLayers = ['heat', 'heat-high', 'heat-severe', 'heat-no-travel']
+
 export function initialize(map: GLMap) {
   for (const layer of map.getStyle().layers) {
     if (layer.type === 'symbol' && layer.id.toLowerCase().includes('country'))
@@ -45,48 +47,71 @@ export function initialize(map: GLMap) {
       type: 'geojson',
       data: { type: 'FeatureCollection', features: [] },
     })
-  map.addLayer({
-    id: 'heat',
-    source: 'weather',
-    type: 'heatmap',
-    paint: {
-      'heatmap-weight': ['get', 'intensity'],
-      'heatmap-radius': [
-        'interpolate',
-        ['linear'],
-        ['zoom'],
-        3,
-        18,
-        6,
-        49,
-        9,
-        140,
-        14,
-        220,
+  // Density adds within a layer. Keep each tier separate so nearby Moderate
+  // points cannot manufacture a Severe or No Travel region.
+  heatLayers.forEach((id, i) =>
+    map.addLayer({
+      id,
+      source: 'weather',
+      type: 'heatmap',
+      filter: [
+        'all',
+        ['>', ['get', 'intensity'], i / 4],
+        ['<=', ['get', 'intensity'], (i + 1) / 4],
       ],
-      'heatmap-intensity': 1.15,
-      'heatmap-color': [
-        'interpolate',
-        ['linear'],
-        ['heatmap-density'],
-        0,
-        'rgba(56,189,248,0)',
-        0.15,
-        '#72c7ed',
-        0.36,
-        '#36bf99',
-        0.55,
-        '#facc15',
-        0.72,
-        '#f97316',
-        0.87,
-        '#dc2626',
-        1,
-        '#581c87',
-      ],
-      'heatmap-opacity': 0.55,
-    },
-  })
+      paint: {
+        'heatmap-weight': [
+          'interpolate',
+          ['linear'],
+          ['get', 'intensity'],
+          0,
+          0,
+          0.25,
+          0.19,
+          0.5,
+          0.43,
+          0.75,
+          0.7,
+          1,
+          1,
+        ],
+        'heatmap-radius': [
+          'interpolate',
+          ['linear'],
+          ['zoom'],
+          4,
+          30,
+          6,
+          65,
+          8,
+          124,
+          14,
+          220,
+        ],
+        'heatmap-intensity': [
+          'interpolate',
+          ['linear'],
+          ['zoom'],
+          4,
+          1.3,
+          6,
+          2.05,
+          8,
+          2.65,
+        ],
+        'heatmap-color': [
+          'interpolate',
+          ['linear'],
+          ['heatmap-density'],
+          0,
+          'rgba(255,255,255,0)',
+          [0.16, 0.35, 0.55, 0.76][i]!,
+          colors[i + 1]!,
+        ],
+        'heatmap-opacity': 0.72,
+      },
+    }),
+  )
   map.addLayer({
     id: 'guide',
     source: 'preview',
@@ -263,8 +288,15 @@ export function endpoints(
     const icon = 'city-' + i
     const canvas = document.createElement('canvas')
     const ctx = canvas.getContext('2d')!
-    const title = p.label.split(',')[0]!.slice(0, 22)
+    let title = p.label.split(',')[0]!.slice(0, 22)
     ctx.font = '600 26px Inter Variable, sans-serif'
+    const maxWidth =
+      Math.min(160, map.getContainer().clientWidth * 0.42) * 2 - 52
+    if (ctx.measureText(title).width > maxWidth) {
+      while (title.length && ctx.measureText(title + '…').width > maxWidth)
+        title = title.slice(0, -1)
+      title += '…'
+    }
     canvas.width = Math.ceil(ctx.measureText(title).width) + 52
     canvas.height = 62
     ctx.font = '600 26px Inter Variable, sans-serif'

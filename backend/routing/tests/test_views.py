@@ -8,8 +8,9 @@ import pytest
 from django.core.cache import cache
 from django.test import Client, override_settings
 
-from routing.services import weather
+from routing.services import directions, weather
 from routing.services.providers import ProviderError
+from routing.services.risk_engine import RiskLevel, evaluate_checkpoint
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 BODY = {
@@ -125,6 +126,7 @@ def test_analyze(client: Client, scenario: str) -> None:
         ("scenario", "fake"),
         ("origin", {**BODY["origin"], "lat": 91}),
         ("destination", BODY["origin"]),
+        ("destination", {**BODY["origin"], "lat": 40.007}),
         ("origin", {}),
         ("destination", {**BODY["destination"], "lng": 181}),
     ],
@@ -133,6 +135,110 @@ def test_validation(client: Client, field: str, value: object) -> None:
     with patch.object(httpx.Client, "get", side_effect=AssertionError):
         r = client.post(URL, {**BODY, field: value}, content_type="application/json")
         assert r.status_code == 400 and field in r.json()
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        [[-105, 40], [-100, 40], [-100, 41], [-100, 40], [-96, 41]],
+        [[-105, 40], [-100, 40], [-100, 41], [-99.999, 40], [-96, 41]],
+        [
+            [-105, 40],
+            [-100, 40],
+            [-100, 41],
+            [-99, 41],
+            [-99, 40],
+            [-100, 40],
+            [-96, 41],
+        ],
+    ],
+)
+def test_reject_waypoint_spurs(bad_line: list) -> None:
+    candidate = route(40)
+    candidate["geometry"]["coordinates"] = bad_line
+    with pytest.raises(ValueError, match="doubles back"):
+        directions._normalize(candidate)
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+def test_skip_narrow_variants_and_name_highways() -> None:
+    base = route(40)
+    base["legs"][0]["summary"] = "I 76 E, I 80 E, I 80 E"
+    base["geometry"]["coordinates"] = [[-105 + i, 40] for i in range(10)]
+    duplicate = route(40)
+    duplicate["geometry"]["coordinates"] = [*base["geometry"]["coordinates"]]
+    duplicate["geometry"]["coordinates"][5] = [-100, 41]
+    reverse = route(40)
+    reverse["legs"][0]["steps"][0]["maneuver"] = {"modifier": "uturn"}
+    with patch.object(
+        directions,
+        "_request",
+        side_effect=[[base], [duplicate], [reverse], [route(42)], [route(39)]],
+    ) as request:
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert request.call_count == 5
+    assert [r["name"] for r in routes] == [
+        "Route 1 · I-76 E / I-80 E",
+        "Route 2",
+        "Route 3",
+    ]
+
+
+@pytest.mark.parametrize(
+    "distance,hours,offset,point_clamped",
+    [
+        (1601, 32, 0, False),
+        (1650, 40, 130, True),
+        (100, 2, 144, False),
+    ],
+)
+def test_forecast_window(
+    client: Client, distance: int, hours: int, offset: int, point_clamped: bool
+) -> None:
+    routes = [
+        {
+            "id": f"route-{i}",
+            "name": f"Route {i}",
+            "coordinates": [[-105, 40], [-95, 41 + i], [-76, 41]],
+            "distance_miles": distance,
+            "duration_seconds": hours * 3600,
+            "segments": [],
+        }
+        for i in range(1, 4)
+    ]
+
+    def seven_days(points: list) -> list:
+        return [(START, [(12.0, 0.0, 0.0)] * 168)] * len(points)
+
+    body = {**BODY, "departure_time": (START + timedelta(hours=offset)).isoformat()}
+    with (
+        patch.object(directions, "get_routes", return_value=routes),
+        patch.object(weather, "forecasts", side_effect=seven_days),
+    ):
+        response_data = client.post(URL, body, content_type="application/json").json()
+    assert response_data["forecast_clamped"] == (offset + 47 > 167)
+    for r in response_data["routes"]:
+        assert not r["checkpoints"][0]["forecast_clamped"]
+        assert r["checkpoints"][-1]["forecast_clamped"] is point_clamped
+
+
+def test_mixed_units_do_not_cross_risk_thresholds() -> None:
+    raw = forecast()
+    raw["hourly_units"].update(showers="cm", snowfall="mm")
+    raw["hourly"].update(
+        wind_speed_10m=[55, 57],
+        rain=[2.54, 2.54],
+        showers=[0.381, 0.382],
+        snowfall=[25.4, 25.41],
+    )
+    with patch.object(httpx.Client, "get", return_value=response(raw)):
+        series = weather.forecasts([BODY["origin"]])[0]
+    assert series[1][0] == pytest.approx((55 * 0.621371, 0.25, 1))
+    for values, expected in zip(
+        series[1], [RiskLevel.MODERATE, RiskLevel.HIGH], strict=True
+    ):
+        p = evaluate_checkpoint(*values, 0, 1)
+        assert p.wind_level == p.rain_level == p.snow_level == expected
 
 
 @override_settings(MAPBOX_ACCESS_TOKEN="test")
