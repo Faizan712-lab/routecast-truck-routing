@@ -14,7 +14,15 @@ export async function fetchJson<T>(
     headers,
   })
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status} ${response.statusText}`)
+    const body = await response.json().catch(() => null)
+    const detail =
+      body?.detail ??
+      (response.status === 400 ? Object.values(body ?? {}).flat()[0] : null)
+    throw new Error(
+      typeof detail === 'string'
+        ? detail
+        : `Request failed (HTTP ${response.status}). Please try again.`,
+    )
   }
   return response.json() as Promise<T>
 }

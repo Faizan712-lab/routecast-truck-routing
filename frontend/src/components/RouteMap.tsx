@@ -1,0 +1,255 @@
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import maplibregl, { type Map as GLMap, type MapMouseEvent } from 'maplibre-gl'
+import 'maplibre-gl/dist/maplibre-gl.css'
+import { Maximize, Minus, Plus, Wind } from 'lucide-react'
+import type {
+  GeocodeResult,
+  HeatmapData,
+  RouteOption,
+  Checkpoint,
+} from '../types/routing'
+import { miles, timestamp } from '../utils/format'
+import {
+  initialize,
+  highlight,
+  drawRoutes,
+  endpoints,
+  raster,
+  update,
+} from '../map/layers'
+import { Badge } from './Results'
+import { Forecast, Legend } from './Forecast'
+
+interface Props {
+  routes?: RouteOption[]
+  heatmap?: HeatmapData
+  selected: string
+  select: (id: string) => void
+  origin: GeocodeResult | null
+  destination: GeocodeResult | null
+  weight: number
+}
+
+function fit(
+  map: GLMap,
+  { routes, origin, destination }: Props,
+  duration = 750,
+) {
+  const bounds = new maplibregl.LngLatBounds()
+  if (routes)
+    for (const route of routes)
+      for (const p of route.coordinates) bounds.extend(p)
+  else
+    for (const place of [origin, destination])
+      if (place) bounds.extend([place.lng, place.lat])
+  if (bounds.isEmpty()) return
+  const { clientWidth: w, clientHeight: h } = map.getContainer()
+  const side = Math.min(w * 0.17, 105)
+  map.fitBounds(bounds, {
+    padding: {
+      left: side,
+      right: w > 740 ? 155 : side,
+      top: h * 0.19,
+      bottom: routes ? Math.min(220, h * 0.36) : h * 0.15,
+    },
+    duration,
+    maxZoom: 11,
+  })
+}
+
+function Details({ name, p }: { name: string; p: Checkpoint }) {
+  return (
+    <div className="details">
+      <h3>
+        {name} · Mile {miles(p.distance_miles)}
+      </h3>
+      <Badge risk={p.risk} />
+      <p className={p.load_escalated ? 'escalated' : ''}>
+        {p.load_escalated && <Wind size={14} />}
+        {p.primary_factor}
+      </p>
+      <dl>
+        {[
+          ['Local ETA', timestamp(p.eta)],
+          ['UTC ETA', timestamp(p.eta, true)],
+          ['Wind', p.wind_mph.toFixed(1) + ' mph'],
+          ['Rain', p.rain_in_hr.toFixed(2) + ' in/hr'],
+          ['Snow', p.snow_in_hr.toFixed(2) + ' in/hr'],
+        ].map(([k, v]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+      {p.forecast_clamped && <small>Nearest available forecast</small>}
+    </div>
+  )
+}
+
+export default function RouteMap(props: Props) {
+  const { routes, heatmap, weight, selected, select, origin, destination } =
+    props
+  const root = useRef<HTMLDivElement>(null)
+  const current = useRef(props)
+  const [map, setMap] = useState<GLMap>()
+  const [notice, setNotice] = useState('')
+  const [popup, setPopup] = useState<{
+    route: string
+    index: number
+    node: HTMLDivElement
+    instance: maplibregl.Popup
+  }>()
+  useEffect(() => {
+    current.current = props
+  })
+  useEffect(() => {
+    let gl: GLMap | undefined
+    const frame = requestAnimationFrame(() => {
+      try {
+        const instance = new maplibregl.Map({
+          container: root.current!,
+          style: 'https://tiles.openfreemap.org/styles/positron',
+          center: [-100, 40],
+          zoom: 5,
+          attributionControl: { compact: true },
+          maxPitch: 0,
+          dragRotate: false,
+        })
+        gl = instance
+        let fallback = false,
+          errors = 0
+        function useRaster() {
+          if (fallback) return
+          fallback = true
+          setMap(undefined)
+          instance.setStyle(raster, { diff: false })
+        }
+        const timer = setTimeout(() => {
+          if (!instance.getLayer('heat')) useRaster()
+        }, 12000)
+        instance.on('error', (e) => {
+          if (!fallback && (!instance.getLayer('heat') || ++errors >= 3))
+            useRaster()
+          else if (fallback && ++errors > 5)
+            setNotice('Basemap unavailable. Check your connection.')
+          if (import.meta.env.DEV)
+            console.debug('Map resource:', e.error.message)
+        })
+        instance.on('style.load', () => {
+          clearTimeout(timer)
+          initialize(instance)
+          setMap(instance)
+        })
+        instance.on('remove', () => clearTimeout(timer))
+        const resize = new ResizeObserver(() => {
+          instance.resize()
+          if (instance.getLayer('heat')) fit(instance, current.current, 0)
+        })
+        resize.observe(root.current!)
+        instance.on('remove', () => resize.disconnect())
+      } catch {
+        setNotice(
+          'Map unavailable. Enable WebGL in your browser to view routes.',
+        )
+      }
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      gl?.remove()
+    }
+  }, [])
+  useEffect(() => {
+    if (!map) return
+    const click = (e: MapMouseEvent) => {
+      if (!map.getLayer('hit')) return
+      const [feature] = map.queryRenderedFeatures(e.point, {
+        layers: ['active-points', 'points', 'hit'],
+      })
+      popup?.instance.remove()
+      if (!feature) return
+      const { route, index } = feature.properties
+      select(route)
+      if (feature.geometry.type !== 'Point') return
+      const [x, y] = feature.geometry.coordinates
+      const node = document.createElement('div')
+      const instance = new maplibregl.Popup({
+        offset: 12,
+        closeOnClick: false,
+        maxWidth: '280px',
+      })
+        .setLngLat([x!, y!])
+        .setDOMContent(node)
+        .addTo(map)
+      instance.on('close', () =>
+        setPopup((old) => (old?.instance === instance ? undefined : old)),
+      )
+      setPopup({ route, index, node, instance })
+    }
+    const hover = (e: MapMouseEvent) => {
+      if (map.getLayer('hit'))
+        map.getCanvas().style.cursor = map.queryRenderedFeatures(e.point, {
+          layers: ['hit', 'points', 'active-points'],
+        }).length
+          ? 'pointer'
+          : ''
+    }
+    map.on('click', click)
+    map.on('mousemove', hover)
+    return () => {
+      map.off('click', click)
+      map.off('mousemove', hover)
+    }
+  }, [map, select, popup])
+  useEffect(() => {
+    if (!map) return
+    drawRoutes(map, routes ?? [])
+    if (!routes) update(map, 'weather', [])
+  }, [map, routes])
+  useEffect(() => {
+    if (map) highlight(map, selected)
+  }, [map, selected])
+  useEffect(() => {
+    if (!map) return
+    endpoints(map, [origin, destination], !heatmap)
+    fit(map, current.current, heatmap ? 750 : 0)
+  }, [map, heatmap, origin, destination])
+  useEffect(() => {
+    if (popup && (popup.route !== selected || !routes)) popup.instance.remove()
+  }, [popup, selected, routes])
+  const route = routes?.find((r) => r.id === popup?.route)
+  const point = popup && route?.checkpoints[popup.index]
+  return (
+    <section className="map-area" aria-label="Route map">
+      <div ref={root} className="map-canvas" />
+      {notice && (
+        <p role="alert" className="map-error">
+          {notice}
+        </p>
+      )}
+      {map && (
+        <div className="zoom pane">
+          <button aria-label="Zoom in" onClick={() => map.zoomIn()}>
+            <Plus size={19} />
+          </button>
+          <button aria-label="Zoom out" onClick={() => map.zoomOut()}>
+            <Minus size={19} />
+          </button>
+          <button aria-label="Fit trip" onClick={() => fit(map, props)}>
+            <Maximize size={16} />
+          </button>
+        </div>
+      )}
+      {map && heatmap ? (
+        <Forecast map={map} data={heatmap} weight={weight} />
+      ) : (
+        <Legend />
+      )}
+      {popup &&
+        point &&
+        route &&
+        createPortal(<Details p={point} name={route.name} />, popup.node)}
+    </section>
+  )
+}
