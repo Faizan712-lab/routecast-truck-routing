@@ -283,8 +283,117 @@ def test_disconnected_locations(
     assert r.json() == {
         "detail": "No driving route is available between these locations. They may be separated by water, an international border, or an unconnected road network."
     }
-    assert get.call_count == 1
+    if not token and payload.get("code") == "NoRoute":
+        assert get.call_count == 3
+        assert all("/nearest/" in c.args[0] for c in get.call_args_list[1:])
+    else:
+        assert get.call_count == 1
     assert ("mapbox" in get.call_args.args[0]) == bool(token)
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize("code", ["NoRoute", "NoSegment"])
+def test_snap_origin_after_osrm_failure(code: str) -> None:
+    nearest = [
+        {"location": p}
+        for p in ([-105, 40], [-104.99, 40], [-104.9900001, 40], [-104.98, 40])
+    ]
+    reverse = route(40)
+    reverse["legs"][0]["steps"][0]["maneuver"] = {"modifier": "uturn"}
+    replies = [
+        response({"code": code}, 400),
+        response({"code": "Ok", "waypoints": nearest}),
+        response({"routes": [reverse]}),
+        response({"routes": [route(40)]}),
+        response({"routes": [route(42), route(39)]}),
+    ]
+    with patch.object(httpx.Client, "get", side_effect=replies) as get:
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert len(routes) == 3
+    calls = get.call_args_list
+    assert len(calls) == 5
+    assert calls[0].kwargs["params"]["radiuses"] == "50000;50000"
+    assert calls[4].kwargs["params"]["radiuses"] == "50000;unlimited;50000"
+    assert calls[1].args[0].endswith("/nearest/v1/driving/-105.000000,40.000000")
+    assert calls[1].kwargs["params"] == {"number": 5}
+    assert calls[2].args[0].endswith("-104.990000,40.000000;-96.000000,41.000000")
+    assert calls[3].args[0].endswith("-104.980000,40.000000;-96.000000,41.000000")
+    assert "/driving/-104.980000,40.000000;" in calls[4].args[0]
+    assert calls[4].args[0].count(";") == 2
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize("index", [0, -1])
+def test_retry_only_the_endpoint_with_a_uturn(index: int) -> None:
+    rejected = route(40)
+    point = rejected["geometry"]["coordinates"][index]
+    rejected["legs"][0]["steps"][0]["maneuver"] = {
+        "modifier": "uturn",
+        "location": [point[0] + 0.001, point[1]],
+    }
+    replies = [
+        response({"code": "Ok", "routes": [rejected]}),
+        response(
+            {
+                "waypoints": [
+                    {"location": [-9.497727, 38.78069]},
+                    {"location": [point[0] + 0.002, point[1]]},
+                ]
+            }
+        ),
+        fake_get("", {}),
+    ]
+    with patch.object(httpx.Client, "get", side_effect=replies) as get:
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert len(routes) == 3
+    assert (
+        get.call_args_list[1]
+        .args[0]
+        .endswith(f"/nearest/v1/driving/{point[0]:.6f},{point[1]:.6f}")
+    )
+    assert f"{point[0] + 0.002:.6f},{point[1]:.6f}" in get.call_args.args[0]
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize("valid", [False, True])
+def test_no_snap_for_interior_turn_or_valid_alternative(valid: bool) -> None:
+    rejected = route(40)
+    rejected["legs"][0]["steps"][0]["maneuver"] = {
+        "modifier": "uturn",
+        "location": [-105, 40] if valid else [-100, 40],
+    }
+    primary = [rejected, route(42)] if valid else [rejected]
+    with patch.object(
+        httpx.Client,
+        "get",
+        side_effect=[response({"routes": primary}), fake_get("", {})],
+    ) as get:
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert len(routes) == 3
+    assert get.call_args.args[0].count(";") == 2
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize("connected", [True, False])
+def test_snap_destination_and_bound_disconnected_retries(
+    client: Client, connected: bool
+) -> None:
+    def fetch(url: str, params: dict) -> httpx.Response:
+        if "/nearest/" in url:
+            lon, lat = (-105, 40) if "-105." in url else (-96, 41)
+            return response(
+                {"waypoints": [{"location": [lon, lat + i / 100]} for i in range(1, 6)]}
+            )
+        if connected and url.endswith(";-96.000000,41.010000"):
+            return fake_get(url, params)
+        return response({"code": "NoRoute"}, 400)
+
+    with patch.object(httpx.Client, "get", side_effect=fetch) as get:
+        r = client.post(
+            URL, {**BODY, "scenario": "storm_demo"}, content_type="application/json"
+        )
+    assert r.status_code == (200 if connected else 422)
+    assert get.call_count == (6 if connected else 7)
 
 
 @override_settings(MAPBOX_ACCESS_TOKEN="")
@@ -309,6 +418,7 @@ def test_upstream_errors(client: Client, failure: Exception | httpx.Response) ->
 @pytest.mark.parametrize("scenario", ["live", "storm_demo"])
 def test_bottleneck(client: Client, count: int, scenario: str) -> None:
     def fetch(url: str, params: dict) -> httpx.Response:
+        assert "/nearest/" not in url
         if "open-meteo" in url:
             return fake_get(url, params)
         if url.count(";") == 2:

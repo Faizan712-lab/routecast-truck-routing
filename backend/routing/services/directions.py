@@ -98,15 +98,20 @@ class NoDrivingRouteError(Exception):
         )
 
 
-def _request(client: httpx.Client, points: list[Point], token: str) -> list:
-    path = ";".join(f"{x:.6f},{y:.6f}" for x, y in points)
-    params = {"overview": "full", "geometries": "geojson", "steps": "true"}
-    if token:
-        url = "https://api.mapbox.com/directions/v5/mapbox/driving/" + path
-        params.update(alternatives="true", access_token=token)
-    else:
-        url = "https://router.project-osrm.org/route/v1/driving/" + path
-        params["alternatives"] = "3"
+class _NoRoadMatch(NoDrivingRouteError):
+    """Explicit NoRoute or NoSegment, distinct from an empty result."""
+
+
+OSRM = "https://router.project-osrm.org"
+# The public router can otherwise snap an unsupported city to another continent.
+MAX_SNAP_METERS = 50_000
+
+
+def _coordinate(point: Point) -> str:
+    return f"{point[0]:.6f},{point[1]:.6f}"
+
+
+def _fetch(client: httpx.Client, url: str, params: dict) -> dict:
     unavailable = "Unable to connect to the routing provider. Please try again later."
     try:
         response = client.get(url, params=params)
@@ -121,22 +126,64 @@ def _request(client: httpx.Client, points: list[Point], token: str) -> list:
     code, message = data.get("code"), str(data.get("message", "")).lower()
     if response.status_code >= 500 or response.status_code in (408, 429):
         raise ProviderError(unavailable, 503)
-    if (
-        code in ("NoRoute", "NoSegment")
-        or (code == "Ok" and data.get("routes") == [])
-        or (
-            not code
-            and message.startswith(
-                ("no route", "no segment", "could not find a matching segment")
-            )
+    if code in ("NoRoute", "NoSegment"):
+        raise _NoRoadMatch
+    if (code == "Ok" and data.get("routes") == []) or (
+        not code
+        and message.startswith(
+            ("no route", "no segment", "could not find a matching segment")
         )
     ):
         raise NoDrivingRouteError
     if not response.is_success:
         raise ProviderError("The routing provider rejected the request.", 400)
+    return data
+
+
+def _request(client: httpx.Client, points: list[Point], token: str) -> list:
+    path = ";".join(map(_coordinate, points))
+    params = {"overview": "full", "geometries": "geojson", "steps": "true"}
+    if token:
+        url = "https://api.mapbox.com/directions/v5/mapbox/driving/" + path
+        params.update(alternatives="true", access_token=token)
+    else:
+        url = f"{OSRM}/route/v1/driving/{path}"
+        params["alternatives"] = "3"
+        radius = str(MAX_SNAP_METERS)
+        params["radiuses"] = ";".join(
+            radius if i in (0, len(points) - 1) else "unlimited"
+            for i in range(len(points))
+        )
+    data = _fetch(client, url, params)
     if not isinstance(data.get("routes"), list):
         raise ProviderError("Invalid directions response.", 500)
     return data["routes"]
+
+
+def _nearest(client: httpx.Client, point: Point) -> list[Point]:
+    url = f"{OSRM}/nearest/v1/driving/{_coordinate(point)}"
+    try:
+        data = _fetch(client, url, {"number": 5})
+    except NoDrivingRouteError:
+        return []
+    if not isinstance(data.get("waypoints"), list):
+        raise ProviderError("Invalid nearest response.", 500)
+    seen = {_coordinate(point)}
+    result = []
+    for waypoint in data["waypoints"][:5]:
+        try:
+            x, y = waypoint["location"]
+            if not (-180 <= x <= 180 and -90 <= y <= 90):
+                continue
+            if haversine(point, (x, y)) * METERS_PER_MILE > MAX_SNAP_METERS:
+                continue
+        except INVALID_DATA:
+            continue
+        coordinate = _coordinate((x, y))
+        if coordinate not in seen:
+            seen.add(coordinate)
+            result.append((x, y))
+    return result
 
 
 @dataclass
@@ -168,6 +215,81 @@ class _Candidate:
         return any(
             all(haversine(p, q) >= 15.5 for q in old.samples) for p in self.samples
         )
+
+
+def _candidates(raw: list) -> list[_Candidate]:
+    result = []
+    for candidate in raw:
+        try:
+            route, midpoint = _normalize(candidate)
+            summary = _summary(candidate.get("legs", []))
+        except INVALID_DATA:
+            continue
+        # Ignore shared endpoints and compare the interior road geometry.
+        footprint = {(round(x, 5), round(y, 5)) for x, y in route["coordinates"][1:-1]}
+        result.append(_Candidate(route, midpoint, footprint, summary))
+    return result
+
+
+def _endpoint_turn(raw: dict, index: int) -> bool:
+    """Only retry explicit U-turns within a quarter mile of the snapped end."""
+    try:
+        endpoint = raw["geometry"]["coordinates"][index]
+        turns = [
+            step["maneuver"]["location"]
+            for leg in raw["legs"]
+            for step in leg.get("steps") or []
+            if step.get("maneuver", {}).get("modifier") == "uturn"
+        ]
+        return bool(turns) and all(haversine(p, endpoint) <= 0.25 for p in turns)
+    except INVALID_DATA:
+        return False
+
+
+def _snap_retry(
+    client: httpx.Client,
+    path: list[Point],
+    deadline: float,
+    indices: tuple[int, ...],
+    rejected: tuple[str, ...] = (),
+) -> tuple[list[Point], list[_Candidate]]:
+    """Try at most two distinct roads per endpoint, never a cross product."""
+    deadline = min(deadline, monotonic() + 10)
+    for index in indices:
+        if monotonic() >= deadline:
+            break
+        nearby = _nearest(client, path[index])
+        for point in [p for p in nearby if _coordinate(p) not in rejected][:2]:
+            if monotonic() >= deadline:
+                raise NoDrivingRouteError
+            trial = path.copy()
+            trial[index] = point
+            try:
+                candidates = _candidates(_request(client, trial, ""))
+            except NoDrivingRouteError:
+                continue
+            if candidates:
+                return trial, candidates
+    raise NoDrivingRouteError
+
+
+def _primary_osrm(
+    client: httpx.Client, path: list[Point], deadline: float
+) -> tuple[list[Point], list[_Candidate]]:
+    try:
+        raw = _request(client, path, "")
+    except _NoRoadMatch:
+        return _snap_retry(client, path, deadline, (0, -1))
+    candidates = _candidates(raw)
+    if raw and not candidates:
+        for index in (0, -1):
+            if all(_endpoint_turn(route, index) for route in raw):
+                rejected = tuple(
+                    _coordinate(route["geometry"]["coordinates"][index])
+                    for route in raw
+                )
+                return _snap_retry(client, path, deadline, (index,), rejected)
+    return path, candidates
 
 
 def get_routes(origin: dict, destination: dict) -> list[dict]:
@@ -212,7 +334,12 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
                 break
             for credential in [token, ""] if token else [""]:
                 try:
-                    candidates = _request(client, path, credential)
+                    if not credential and len(path) == 2:
+                        endpoints, candidates = _primary_osrm(client, path, deadline)
+                        for alternate in paths[1:]:
+                            alternate[0], alternate[-1] = endpoints
+                    else:
+                        candidates = _candidates(_request(client, path, credential))
                 except NoDrivingRouteError:
                     if len(path) == 2:
                         raise
@@ -229,18 +356,7 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
                         return _finish(accepted, deferred)
                     break
                 before = len(accepted)
-                for candidate in candidates:
-                    try:
-                        route, midpoint = _normalize(candidate)
-                        summary = _summary(candidate.get("legs", []))
-                    except INVALID_DATA:
-                        continue
-                    # Ignore shared endpoints and compare the interior road geometry.
-                    footprint = {
-                        (round(x, 5), round(y, 5))
-                        for x, y in route["coordinates"][1:-1]
-                    }
-                    item = _Candidate(route, midpoint, footprint, summary)
+                for item in candidates:
                     if all(item.distinct_from(old, False) for old in accepted):
                         accepted.append(item)
                         if len(accepted) == 3:
