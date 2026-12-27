@@ -329,7 +329,98 @@ def test_snap_only_failed_primary(code: str) -> None:
     assert requests[1].url.params["number"] == "5"
     assert requests[2].url.path.endswith("-104.999000,40.000000;-96.000000,41.000000")
     assert requests[3].url.path.endswith("-104.998000,40.000000;-96.000000,41.000000")
-    assert all(r.extensions["timeout"]["read"] <= 2.5 for r in requests[1:])
+    assert all(r.extensions["timeout"]["read"] == 6.0 for r in requests[1:])
+
+
+def endpoint_turn(seconds: float, start: float = -105) -> dict:
+    candidate = route(40)
+    candidate["duration"] = seconds
+    candidate["geometry"]["coordinates"][0] = [start, 40]
+    candidate["legs"][0]["steps"][0]["maneuver"] = {
+        "modifier": "uturn",
+        "location": [start + 0.001, 40],
+    }
+    return candidate
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+def test_clustered_city_snaps_try_forward_and_perpendicular_roads() -> None:
+    probes = []
+
+    def fetch(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        point = [float(v) for v in path.split("/")[-1].split(";")[0].split(",")]
+        if "/nearest/" in path:
+            probes.append(point)
+            if len(probes) == 1:
+                return response(
+                    {
+                        "waypoints": [
+                            {"location": [-104.999, 40]},
+                            {"location": [-104.998, 40]},
+                        ]
+                    }
+                )
+            return response(
+                {"waypoints": [{"location": [point[0] + 0.0001, point[1]]}]}
+            )
+        if not probes:
+            return response({"code": "Ok", "routes": [endpoint_turn(1000)]})
+        if len(probes) < 3:
+            return response({"code": "NoRoute"}, 400)
+        assert point[0] == pytest.approx(probes[-1][0] + 0.0001, abs=1e-6, rel=0)
+        clean = route(40)
+        clean["geometry"]["coordinates"][0] = point
+        return response({"routes": [clean]})
+
+    with patch.object(httpx.HTTPTransport, "handle_request", side_effect=fetch) as get:
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert len(probes) == 3
+    assert get.call_count == 8
+    assert routes[0]["duration_seconds"] == 33000
+    for probe in probes[1:]:
+        meters = directions.haversine(probes[0], probe) * directions.METERS_PER_MILE
+        assert meters == pytest.approx(2000, abs=1)
+    assert directions.haversine(probes[1], probes[2]) > 1.7
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+def test_only_endpoint_turns_can_be_retained_as_last_resort() -> None:
+    inland = endpoint_turn(100)
+    inland["geometry"]["coordinates"][2:2] = [[-101, 40], [-100, 40]]
+    replies = [
+        response({"code": "Ok", "routes": [inland, endpoint_turn(30000)]}),
+        response({"waypoints": [{"location": [-104.99, 40]}]}),
+        response({"code": "Ok", "routes": [endpoint_turn(29000, -104.99)]}),
+    ]
+    with patch.object(httpx.HTTPTransport, "handle_request", side_effect=replies):
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert [r["duration_seconds"] for r in routes] == [29000]
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+def test_preserve_valid_primary_if_nearest_times_out() -> None:
+    replies = [response({"routes": [endpoint_turn(30000)]}), httpx.ReadTimeout("slow")]
+    with patch.object(httpx.HTTPTransport, "handle_request", side_effect=replies):
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert routes[0]["duration_seconds"] == 30000
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"code": "Ok", "routes": [endpoint_turn(1, -9.49)]},
+        {"code": "Ok", "routes": [route(40)], "waypoints": [{"distance": 5500000}]},
+    ],
+)
+def test_reject_distant_osrm_snap(client: Client, payload: dict) -> None:
+    with patch.object(
+        httpx.HTTPTransport, "handle_request", return_value=response(payload)
+    ) as get:
+        r = client.post(URL, BODY, content_type="application/json")
+    assert r.status_code == 422
+    assert get.call_count == 1
 
 
 @override_settings(MAPBOX_ACCESS_TOKEN="")
@@ -400,7 +491,7 @@ def test_expired_snap_budget_stops_before_retry(client: Client) -> None:
     ]
     with (
         patch.object(httpx.HTTPTransport, "handle_request", side_effect=replies) as get,
-        patch.object(directions, "monotonic", side_effect=[0, 1, 1, 9, 9]),
+        patch.object(directions, "monotonic", side_effect=[0, 1, 1, 17, 17]),
     ):
         r = client.post(URL, BODY, content_type="application/json")
     assert r.status_code == 422

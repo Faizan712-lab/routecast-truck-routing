@@ -1,8 +1,9 @@
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import pairwise, takewhile
+from itertools import islice, pairwise
 from math import cos, isfinite, pi
 from time import monotonic
 
@@ -30,8 +31,8 @@ def _timing(item: dict) -> dict:
     return {"distance_miles": miles, "duration_seconds": seconds}
 
 
-def _has_spur(line: list[Point], lengths: list[float]) -> bool:
-    """Detect reversals and loops even when a via stop splits the maneuver."""
+def _spurs(line: list[Point], lengths: list[float]) -> Iterator[tuple[float, float]]:
+    """Yield start/end mileage for each reversal or retraced loop."""
     visited = {(round(line[0][0], 5), round(line[0][1], 5)): 0.0}
     previous = None
     for i, (a, b) in enumerate(pairwise(line), 1):
@@ -40,13 +41,12 @@ def _has_spur(line: list[Point], lengths: list[float]) -> bool:
         # Rejoining the same junction after a substantial detour is a loop.
         junction = (round(b[0], 5), round(b[1], 5))
         if junction in visited and lengths[i] - visited[junction] > 0.1:
-            return True
+            yield visited[junction], lengths[i]
         visited[junction] = lengths[i]
         heading = bearing(a, b)
         if previous is not None and cos(heading - previous) < -0.99:
-            return True
+            yield lengths[i - 1], lengths[i - 1]
         previous = heading
-    return False
 
 
 def _summary(legs: list[dict]) -> str:
@@ -63,7 +63,7 @@ class _Spur(ValueError):
     pass
 
 
-def _normalize(raw: dict) -> tuple[dict, Point]:
+def _normalize(raw: dict, *, allow_endpoint: bool = False) -> tuple[dict, Point]:
     timing = _timing(raw)
     geometry = raw["geometry"]
     if geometry["type"] != "LineString" or not all(timing.values()):
@@ -75,10 +75,13 @@ def _normalize(raw: dict) -> tuple[dict, Point]:
     lengths = cumulative(line)
     if not lengths[-1]:
         raise ValueError
-    if _has_spur(line, lengths) or any(
+    doubles_back = any(_spurs(line, lengths)) or any(
         step.get("maneuver", {}).get("modifier") == "uturn"
         for leg in legs
         for step in (leg.get("steps") or [])
+    )
+    if doubles_back and not (
+        allow_endpoint and any(_endpoint_spur(raw, i) for i in (0, -1))
     ):
         raise _Spur("Route doubles back")
     segments = []
@@ -108,6 +111,8 @@ class _NoMatch(NoDrivingRouteError):
 
 
 OSRM = "https://router.project-osrm.org"
+MAX_SNAP_MILES = 3000 / METERS_PER_MILE
+FALLBACK_SECONDS = 15.0
 
 
 def _request(
@@ -128,7 +133,34 @@ def _request(
     data = _fetch(client, url, params, deadline)
     if not isinstance(data.get("routes"), list):
         raise ProviderError("Invalid directions response.", 500)
+    if not token and len(points) == 2:
+        try:
+            for i, waypoint in enumerate(data.get("waypoints") or []):
+                if (
+                    not 0 <= waypoint.get("distance", 0) <= METERS_PER_MILE
+                    or haversine(points[i], waypoint.get("location", points[i])) > 1
+                ):
+                    raise NoDrivingRouteError
+        except INVALID_DATA as exc:
+            raise ProviderError("Invalid directions response.", 500) from exc
+        if data["routes"]:
+            return _nearby_routes(data["routes"], points, 1.0)
     return data["routes"]
+
+
+def _nearby_routes(routes: list, points: list[Point], limit: float) -> list:
+    """Verify actual road endpoints even if the provider omits snap distances."""
+    nearby = []
+    for route in routes:
+        try:
+            line = route["geometry"]["coordinates"]
+            if all(haversine(points[i], line[i]) <= limit for i in (0, -1)):
+                nearby.append(route)
+        except INVALID_DATA:
+            continue
+    if not nearby:
+        raise NoDrivingRouteError
+    return nearby
 
 
 def _fetch(
@@ -145,7 +177,7 @@ def _fetch(
                 raise NoDrivingRouteError
             # HTTPX read timeouts reset on each chunk of a large geometry.
             with client.stream(
-                "GET", url, params=params, timeout=min(2.5, remaining)
+                "GET", url, params=params, timeout=min(6.0, remaining)
             ) as response:
                 body = bytearray()
                 for chunk in response.iter_bytes():
@@ -219,20 +251,27 @@ def _endpoint_spur(raw: dict, index: int) -> bool:
             for step in leg.get("steps") or []
             if step.get("maneuver", {}).get("modifier") == "uturn"
         ]
-        if turns:
-            return all(haversine(end, turn) <= 0.25 for turn in turns)
-        points = iter(line) if index == 0 else reversed(line)
-        local = list(takewhile(lambda p: haversine(end, p) <= 0.25, points))
-        return _has_spur(local, cumulative(local))
+        lengths = cumulative(line)
+        spans = list(_spurs(line, lengths))
+        return (
+            bool(turns or spans)
+            and all(haversine(end, turn) <= 0.25 for turn in turns)
+            and all(
+                (stop if index == 0 else lengths[-1] - start) <= 0.25
+                for start, stop in spans
+            )
+        )
     except INVALID_DATA:
         return False
 
 
-def _candidates(raw: list, rejected: list | None = None) -> list[_Candidate]:
+def _candidates(
+    raw: list, rejected: list | None = None, *, allow_endpoint: bool = False
+) -> list[_Candidate]:
     result = []
     for candidate in raw:
         try:
-            route, midpoint = _normalize(candidate)
+            route, midpoint = _normalize(candidate, allow_endpoint=allow_endpoint)
             summary = _summary(candidate.get("legs", []))
         except _Spur:
             if rejected is not None:
@@ -246,48 +285,91 @@ def _candidates(raw: list, rejected: list | None = None) -> list[_Candidate]:
     return result
 
 
+def _nearest(client: httpx.Client, center: Point, deadline: float) -> list[Point]:
+    url = f"{OSRM}/nearest/v1/driving/{center[0]:.6f},{center[1]:.6f}"
+    try:
+        data = _fetch(client, url, {"number": 5}, deadline)
+    except NoDrivingRouteError:
+        return []
+    if not isinstance(data.get("waypoints"), list):
+        raise ProviderError("Invalid nearest response.", 500)
+    points: list[Point] = []
+    for waypoint in data["waypoints"][:5]:
+        try:
+            lon, lat = waypoint["location"]
+            point = (round(lon, 6), round(lat, 6))
+            if (
+                -180 <= lon <= 180
+                and -90 <= lat <= 90
+                and haversine(center, point) <= 1
+                and point not in points
+            ):
+                points.append(point)
+        except INVALID_DATA:
+            continue
+    return points
+
+
+def _snap_points(
+    client: httpx.Client, path: list[Point], index: int, rejected: list, deadline: float
+) -> Iterator[Point]:
+    origin, other = path[index], path[-1 if index == 0 else 0]
+    used = [origin, *(r["geometry"]["coordinates"][index] for r in rejected)]
+    seen = {(round(x, 6), round(y, 6)) for x, y in used}
+    nearby = _nearest(client, origin, deadline)
+    local = [p for p in nearby if p not in seen]
+    yield from local[:2]
+    # Probe beyond a junction only after its local road choices fail.
+    if (
+        not nearby
+        or haversine(origin, other) < 4
+        or any(haversine(origin, p) > 0.25 for p in nearby)
+    ):
+        return
+    seen.update(nearby)
+    heading = bearing(origin, other)
+    for angle in (0, pi / 2, -pi / 2):
+        center = move(origin, heading + angle, 2000 / METERS_PER_MILE)
+        for point in _nearest(client, center, deadline):
+            if point not in seen and 0.75 < haversine(origin, point) <= MAX_SNAP_MILES:
+                seen.add(point)
+                yield point
+                break
+
+
 def _snap_retry(
     client: httpx.Client, path: list[Point], ends: dict[int, list], deadline: float
 ) -> list[_Candidate]:
-    """Two distinct roads per affected endpoint, sharing one time budget."""
-    deadline = min(deadline, monotonic() + 7)
-    for index, rejected in ends.items():
-        x, y = path[index]
-        url = f"{OSRM}/nearest/v1/driving/{x:.6f},{y:.6f}"
-        try:
-            data = _fetch(client, url, {"number": 5}, deadline)
-        except NoDrivingRouteError:
-            continue
-        if not isinstance(data.get("waypoints"), list):
-            raise ProviderError("Invalid nearest response.", 500)
-        seen = {(round(x, 6), round(y, 6))}
-        for route in rejected:
-            lon, lat = route["geometry"]["coordinates"][index]
-            seen.add((round(lon, 6), round(lat, 6)))
-        attempts = 0
-        for waypoint in data["waypoints"][:5]:
-            try:
-                lon, lat = waypoint["location"]
-                point = (round(lon, 6), round(lat, 6))
-                if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+    """Try at most four routes. Never use a waypoint detour as a last resort."""
+    deadline = min(deadline, monotonic() + FALLBACK_SECONDS)
+    reserve = [route for routes in ends.values() for route in routes]
+    try:
+        for index, rejected in ends.items():
+            points = _snap_points(client, path, index, rejected, deadline)
+            for point in islice(points, 4 // len(ends)):
+                trial = path.copy()
+                trial[index] = point
+                try:
+                    raw = _request(client, trial, "", deadline)
+                    nearby = _nearby_routes(raw, path, MAX_SNAP_MILES)
+                except NoDrivingRouteError:
                     continue
-                if point in seen or haversine(path[index], point) > 1:
-                    continue
-            except INVALID_DATA:
-                continue
-            seen.add(point)
-            trial = path.copy()
-            trial[index] = point
-            attempts += 1
-            try:
-                candidates = _candidates(_request(client, trial, "", deadline))
+                candidates = _candidates(nearby, reserve if rejected else None)
                 if candidates:
                     return candidates
-            except NoDrivingRouteError:
-                pass
-            if attempts == 2:
-                break
-    raise NoDrivingRouteError
+    except ProviderError as exc:
+        if not reserve or exc.status != 503:
+            raise
+    # Recheck every maneuver and loop before accepting a short endpoint reversal.
+    eligible = _candidates(reserve, allow_endpoint=True)
+    if not eligible:
+        raise NoDrivingRouteError
+    return [
+        min(
+            eligible,
+            key=lambda c: (c.route["duration_seconds"], c.route["distance_miles"]),
+        )
+    ]
 
 
 def _primary_osrm(
@@ -300,11 +382,15 @@ def _primary_osrm(
     else:
         rejected: list[dict] = []
         candidates = _candidates(raw, rejected)
-        if not raw or len(rejected) != len(raw):
+        if candidates or not rejected:
             return candidates, False
-        ends = {
-            i: rejected for i in (0, -1) if all(_endpoint_spur(r, i) for r in rejected)
-        }
+        # A separate invalid alternative must not veto an endpoint-only route.
+        ends = {}
+        for route in rejected:
+            for index in (0, -1):
+                if _endpoint_spur(route, index):
+                    ends.setdefault(index, []).append(route)
+                    break
         if not ends:
             return candidates, False
     return _snap_retry(client, path, ends, deadline), True
@@ -343,7 +429,8 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
     accepted: list[_Candidate] = []
     deferred: list[_Candidate] = []
     # Leave time for the forecast batches within the web worker's timeout.
-    deadline = monotonic() + 15
+    started = monotonic()
+    deadline = started + 15
     snapped = False
     with httpx.Client(
         timeout=12, headers={"User-Agent": "WeatherAwareTruckRouting/1.0"}
@@ -360,7 +447,7 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
                     if credential:
                         candidates = _candidates(_request(client, path, credential))
                     elif len(path) == 2:
-                        candidates, snapped = _primary_osrm(client, path, deadline)
+                        candidates, snapped = _primary_osrm(client, path, started + 24)
                     else:
                         candidates = _candidates(_request(client, path, "", deadline))
                 except NoDrivingRouteError:
