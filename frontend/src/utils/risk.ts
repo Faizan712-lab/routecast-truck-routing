@@ -118,11 +118,21 @@ export function rankRoutes(data: AnalyzeRouteResponse, weight: number) {
       return a.id.localeCompare(b.id)
     })
   const winner = routes[0]!,
-    runner = routes[1]!
+    runner = routes[1]
+  const unsafe = winner.summary.no_travel_miles > 0
+  const warning = unsafe
+    ? 'Safety warning! All routes include No Travel miles. Do not travel. '
+    : ''
+  if (!runner)
+    return {
+      routes,
+      winner,
+      unsafe,
+      reason: warning + label(winner.id) + ' is the only route.',
+    }
   const x = key(winner),
     y = key(runner)
   const i = x.findIndex((n, j) => n !== y[j])
-  const unsafe = winner.summary.no_travel_miles > 0
   const name = label(winner.id),
     other = label(runner.id)
   let reason = `${name} and ${other} tie on all criteria. Input order retained.`
@@ -136,9 +146,6 @@ export function rankRoutes(data: AnalyzeRouteResponse, weight: number) {
     routes,
     winner,
     unsafe,
-    reason:
-      (unsafe
-        ? 'Safety warning! All routes include No Travel miles. Do not travel. '
-        : '') + reason,
+    reason: warning + reason,
   }
 }

@@ -1,12 +1,15 @@
 import re
+from dataclasses import dataclass
+from functools import cached_property
 from itertools import pairwise
 from math import cos, isfinite, pi
+from time import monotonic
 
 import httpx
 from django.conf import settings
 from django.core.cache import cache
 
-from .providers import INVALID_DATA, ProviderError, get_json, key
+from .providers import INVALID_DATA, ProviderError, key
 from .sampler import (
     METERS_PER_MILE,
     Point,
@@ -87,6 +90,14 @@ def _normalize(raw: dict) -> tuple[dict, Point]:
     return route, interpolate(line, lengths, lengths[-1] / 2)
 
 
+class NoDrivingRouteError(Exception):
+    def __init__(self) -> None:
+        super().__init__(
+            "No driving route is available between these locations. They may be separated "
+            "by water, an international border, or an unconnected road network."
+        )
+
+
 def _request(client: httpx.Client, points: list[Point], token: str) -> list:
     path = ";".join(f"{x:.6f},{y:.6f}" for x, y in points)
     params = {"overview": "full", "geometries": "geojson", "steps": "true"}
@@ -96,16 +107,73 @@ def _request(client: httpx.Client, points: list[Point], token: str) -> list:
     else:
         url = "https://router.project-osrm.org/route/v1/driving/" + path
         params["alternatives"] = "3"
-    data = get_json(client, url, params)
-    if not isinstance(data, dict) or not isinstance(data.get("routes"), list):
-        raise ProviderError("Invalid directions response.")
+    unavailable = "Unable to connect to the routing provider. Please try again later."
+    try:
+        response = client.get(url, params=params)
+    except httpx.RequestError as exc:
+        raise ProviderError(unavailable, 503) from exc
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    code, message = data.get("code"), str(data.get("message", "")).lower()
+    if response.status_code >= 500 or response.status_code in (408, 429):
+        raise ProviderError(unavailable, 503)
+    if (
+        code in ("NoRoute", "NoSegment")
+        or (code == "Ok" and data.get("routes") == [])
+        or (
+            not code
+            and message.startswith(
+                ("no route", "no segment", "could not find a matching segment")
+            )
+        )
+    ):
+        raise NoDrivingRouteError
+    if not response.is_success:
+        raise ProviderError("The routing provider rejected the request.", 400)
+    if not isinstance(data.get("routes"), list):
+        raise ProviderError("Invalid directions response.", 500)
     return data["routes"]
+
+
+@dataclass
+class _Candidate:
+    route: dict
+    midpoint: Point
+    footprint: set[tuple[float, float]]
+    summary: str
+
+    @cached_property
+    def samples(self) -> list[Point]:
+        line = self.route["coordinates"]
+        lengths = cumulative(line)
+        points = [interpolate(line, lengths, i) for i in range(int(lengths[-1]) + 1)]
+        return [*points, line[-1]]
+
+    def distinct_from(self, old: "_Candidate", relaxed: bool) -> bool:
+        distance = old.route["distance_miles"]
+        similar = haversine(self.midpoint, old.midpoint) < max(
+            1, distance * 0.015
+        ) and abs(self.route["distance_miles"] - distance) < max(0.5, distance * 0.02)
+        shared = len(self.footprint & old.footprint) / max(1, len(self.footprint))
+        if not similar and shared <= 0.70:
+            return True
+        if not relaxed or shared > 0.85:
+            return False
+        # Bound the distance to the nearest road segment with a one-mile
+        # reference sample and half a mile of allowance between samples.
+        return any(
+            all(haversine(p, q) >= 15.5 for q in old.samples) for p in self.samples
+        )
 
 
 def get_routes(origin: dict, destination: dict) -> list[dict]:
     a, b = [[p["lng"], p["lat"]] for p in (origin, destination)]
     token = settings.MAPBOX_ACCESS_TOKEN
-    cache_key = key("directions-v2", (a, b, bool(token)))
+    cache_key = key("directions-v3", (a, b, bool(token)))
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -114,12 +182,16 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
     for fraction, offset in (
         (0.35, 0.18),
         (0.65, -0.18),
+        (0.25, -0.14),
+        (0.35, 0.12),
+        (0.25, 0.05),
+        (0.35, -0.06),
+        (0.25, -0.04),
         (0.35, -0.28),
         (0.65, 0.28),
         (0.5, -0.38),
         (0.5, 0.38),
         (0.65, -0.12),
-        (0.35, 0.12),
     ):
         center = move(a, bearing(a, b), miles * fraction)
         waypoint = move(
@@ -128,56 +200,72 @@ def get_routes(origin: dict, destination: dict) -> list[dict]:
             min(220, miles * abs(offset)),
         )
         paths.append([a, waypoint, b])
-    routes: list[dict] = []
-    midpoints: list[Point] = []
-    footprints: list[set[tuple[float, float]]] = []
-    failure = ProviderError("Could not find three distinct driving routes.")
+    accepted: list[_Candidate] = []
+    deferred: list[_Candidate] = []
+    # Leave time for the forecast batches within the web worker's timeout.
+    deadline = monotonic() + 30
     with httpx.Client(
         timeout=12, headers={"User-Agent": "WeatherAwareTruckRouting/1.0"}
     ) as client:
         for path in paths:
+            if len(accepted) == 3 or (accepted and monotonic() >= deadline):
+                break
             for credential in [token, ""] if token else [""]:
                 try:
                     candidates = _request(client, path, credential)
+                except NoDrivingRouteError:
+                    if len(path) == 2:
+                        raise
+                    break  # Only this waypoint is unreachable.
                 except ProviderError as exc:
-                    failure = exc
-                    continue
-                before = len(routes)
+                    if credential:
+                        token = ""
+                        continue
+                    if len(path) == 2:
+                        raise
+                    if exc.status == 503:
+                        if not accepted:
+                            raise
+                        return _finish(accepted, deferred)
+                    break
+                before = len(accepted)
                 for candidate in candidates:
                     try:
                         route, midpoint = _normalize(candidate)
                         summary = _summary(candidate.get("legs", []))
                     except INVALID_DATA:
                         continue
-                    if any(
-                        haversine(midpoint, mid) < max(1, old["distance_miles"] * 0.015)
-                        and abs(route["distance_miles"] - old["distance_miles"])
-                        < max(0.5, old["distance_miles"] * 0.02)
-                        for old, mid in zip(routes, midpoints, strict=True)
-                    ):
-                        continue
                     # Ignore shared endpoints and compare the interior road geometry.
                     footprint = {
                         (round(x, 5), round(y, 5))
                         for x, y in route["coordinates"][1:-1]
                     }
-                    if footprint and any(
-                        len(old & footprint) > 0.70 * len(footprint)
-                        for old in footprints
-                    ):
-                        continue
-                    number = len(routes) + 1
-                    name = f"Route {number}"
-                    if summary:
-                        name += f" · {summary}"
-                    routes.append({**route, "id": f"route-{number}", "name": name})
-                    footprints.append(footprint)
-                    midpoints.append(midpoint)
-                    if number == 3:
-                        cache.set(cache_key, routes, 900)
-                        return routes
-                if len(routes) > before:
+                    item = _Candidate(route, midpoint, footprint, summary)
+                    if all(item.distinct_from(old, False) for old in accepted):
+                        accepted.append(item)
+                        if len(accepted) == 3:
+                            break
+                    else:
+                        deferred.append(item)
+                if len(accepted) > before:
                     break
-            if not routes and failure.status == 503:
-                break
-    raise failure
+    routes = _finish(accepted, deferred)
+    cache.set(cache_key, routes, 900)
+    return routes
+
+
+def _finish(accepted: list[_Candidate], deferred: list[_Candidate]) -> list[dict]:
+    if not accepted:
+        raise NoDrivingRouteError
+    for item in deferred:
+        if len(accepted) == 3:
+            break
+        if all(item.distinct_from(old, True) for old in accepted):
+            accepted.append(item)
+    routes = []
+    for number, item in enumerate(accepted, 1):
+        name = f"Route {number}"
+        if item.summary:
+            name += f" · {item.summary}"
+        routes.append({**item.route, "id": f"route-{number}", "name": name})
+    return routes

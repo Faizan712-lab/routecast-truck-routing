@@ -18,3 +18,7 @@ dist/
 backend/staticfiles/
 *.log
 .DS_Store
+.vercel/
+.railway/
+*.pem
+*.key

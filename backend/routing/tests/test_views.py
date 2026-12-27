@@ -261,16 +261,93 @@ def test_fallback_waypoints_and_cache(client: Client) -> None:
         assert get.call_args_list[2].args[0].count(";") == 2
 
 
-@override_settings(MAPBOX_ACCESS_TOKEN="")
-def test_upstream_errors(client: Client) -> None:
+@pytest.mark.parametrize(
+    "token,status,payload",
+    [
+        ("", 400, {"code": "NoRoute"}),
+        ("test", 200, {"code": "NoRoute", "message": "No route found"}),
+        ("test", 400, {"code": "NoSegment"}),
+        ("", 200, {"code": "Ok", "routes": []}),
+        ("", 400, {"message": "No route found between points"}),
+    ],
+)
+def test_disconnected_locations(
+    client: Client, settings: Any, token: str, status: int, payload: dict
+) -> None:
+    settings.MAPBOX_ACCESS_TOKEN = token
     with patch.object(
-        httpx.Client, "get", return_value=response({"routes": [route(40)]})
-    ):
+        httpx.Client, "get", return_value=response(payload, status)
+    ) as get:
         r = client.post(URL, BODY, content_type="application/json")
-        assert r.status_code == 502 and "detail" in r.json()
-    with patch.object(httpx.Client, "get", side_effect=httpx.ReadTimeout("timeout")):
+    assert r.status_code == 422
+    assert r.json() == {
+        "detail": "No driving route is available between these locations. They may be separated by water, an international border, or an unconnected road network."
+    }
+    assert get.call_count == 1
+    assert ("mapbox" in get.call_args.args[0]) == bool(token)
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("timeout"),
+        httpx.ConnectError("DNS"),
+        response({}, 503),
+        response({}, 429),
+    ],
+)
+def test_upstream_errors(client: Client, failure: Exception | httpx.Response) -> None:
+    with patch.object(httpx.Client, "get", side_effect=[failure]):
         r = client.post(URL, BODY, content_type="application/json")
-        assert r.status_code == 503 and "detail" in r.json()
+    assert r.status_code == 503
+    assert r.json()["detail"].startswith("Unable to connect to the routing provider")
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("scenario", ["live", "storm_demo"])
+def test_bottleneck(client: Client, count: int, scenario: str) -> None:
+    def fetch(url: str, params: dict) -> httpx.Response:
+        if "open-meteo" in url:
+            return fake_get(url, params)
+        if url.count(";") == 2:
+            return response({"code": "NoSegment"}, 400)
+        return response({"code": "Ok", "routes": [route(40), route(42)][:count]})
+
+    with patch.object(httpx.Client, "get", side_effect=fetch):
+        r = client.post(
+            URL, {**BODY, "scenario": scenario}, content_type="application/json"
+        )
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["routes"]) == count
+    assert data["meta"]["route_notice"].startswith(
+        f"Only {count} distinct driving route"
+    )
+    assert data["recommended_route_id"] == data["routes"][0]["id"]
+    assert data["heatmap"]["hours"] == list(range(48))
+    assert data["heatmap"]["points"]
+    assert all(
+        route["checkpoints"] and "avg_risk" in route["summary"]
+        for route in data["routes"]
+    )
+    if count == 1:
+        assert "Route 1 is the only route." in data["recommendation_reason"]
+
+
+@override_settings(MAPBOX_ACCESS_TOKEN="")
+@pytest.mark.parametrize("latitude,expected", [(40.02, 1), (40.4, 2)])
+def test_overlap_second_pass(latitude: float, expected: int) -> None:
+    first = route(40)
+    first["geometry"]["coordinates"] = [[-105 + i, 40] for i in range(12)]
+    other = route(40)
+    other["geometry"]["coordinates"] = first["geometry"]["coordinates"].copy()
+    other["geometry"]["coordinates"][2:4] = [[-103, latitude], [-102, latitude]]
+    with patch.object(directions, "_request", return_value=[first, other]) as request:
+        routes = directions.get_routes(BODY["origin"], BODY["destination"])
+    assert len(routes) == expected
+    assert request.call_count > 3
 
 
 @override_settings(NOMINATIM_SEARCH_URL="https://example.org/search")

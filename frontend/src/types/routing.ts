@@ -23,7 +23,11 @@ export interface AnalyzeRouteRequest {
 
 export interface AnalyzeRouteResponse {
   scenario: Scenario
-  routes: [RouteOption, RouteOption, RouteOption]
+  routes:
+    | [RouteOption]
+    | [RouteOption, RouteOption]
+    | [RouteOption, RouteOption, RouteOption]
+  meta?: { route_notice?: string }
   recommended_route_id: string
   recommendation_reason: string
   forecast_clamped: boolean

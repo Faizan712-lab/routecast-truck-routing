@@ -44,6 +44,8 @@ class Storm:
                 point: tuple[float, float, float], nearby: list = others
             ) -> float:
                 x, y, t = point
+                if not nearby:
+                    return float("inf")
                 return min(
                     hypot(x - u - 13 * (t - s), y - v - 5 * (t - s))
                     for u, v, s in nearby

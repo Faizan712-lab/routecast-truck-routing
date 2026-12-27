@@ -4,6 +4,7 @@ from rest_framework.response import Response
 
 from .serializers import AnalyzeRouteSerializer, GeocodeSerializer
 from .services import analysis, geocoding
+from .services.directions import NoDrivingRouteError
 from .services.providers import ProviderError
 
 
@@ -28,5 +29,7 @@ def analyze(request: Request) -> Response:
     serializer.is_valid(raise_exception=True)
     try:
         return Response(analysis.analyze_routes(**serializer.validated_data))
+    except NoDrivingRouteError as exc:
+        return Response({"detail": str(exc)}, status=422)
     except ProviderError as exc:
         return Response({"detail": str(exc)}, status=exc.status)

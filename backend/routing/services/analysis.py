@@ -68,7 +68,7 @@ def analyze_routes(
     clamped = heatmap.pop("forecast_clamped") or any(
         p["forecast_clamped"] for track in tracks for p in track
     )
-    return {
+    response = {
         "scenario": scenario,
         "routes": [results[s.route_id] for s in ranked],
         "recommended_route_id": ranked[0].route_id,
@@ -76,3 +76,14 @@ def analyze_routes(
         "forecast_clamped": clamped,
         "heatmap": heatmap,
     }
+    count = len(routes)
+    if count < 3:
+        description = (
+            "1 distinct driving route is"
+            if count == 1
+            else "2 distinct driving routes are"
+        )
+        response["meta"] = {
+            "route_notice": f"Only {description} available along this corridor due to road network constraints."
+        }
+    return response

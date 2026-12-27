@@ -338,6 +338,7 @@ export default function App() {
             selected={active}
             select={setSelected}
             clamped={data.forecast_clamped}
+            notice={data.meta?.route_notice}
           />
         )}
       </aside>

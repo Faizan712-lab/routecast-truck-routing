@@ -17,11 +17,13 @@ export function Results({
   selected,
   select,
   clamped,
+  notice,
 }: {
   ranking: ReturnType<typeof rankRoutes>
   selected: string
   select: (id: string) => void
   clamped: boolean
+  notice?: string
 }) {
   const { winner, reason, routes, unsafe } = ranking
   return (
@@ -37,6 +39,12 @@ export function Results({
           <p>{reason}</p>
         </div>
       </div>
+      {notice && (
+        <p className="forecast-note" role="status">
+          <Info size={16} />
+          {notice}
+        </p>
+      )}
       {clamped && (
         <p className="forecast-note" role="status">
           <Info size={16} /> Some times fall outside the 7-day forecast. They
@@ -44,8 +52,8 @@ export function Results({
         </p>
       )}
       <div className="section-title">
-        <h2>Route comparison</h2>
-        <small>Ranked by risk</small>
+        <h2>{routes.length === 1 ? 'Route details' : 'Route comparison'}</h2>
+        {routes.length > 1 && <small>Ranked by risk</small>}
       </div>
       {routes.map((r, i) => (
         <button
