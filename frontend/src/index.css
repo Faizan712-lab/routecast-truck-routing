@@ -39,6 +39,7 @@ svg {
 .dashboard {
   display: grid;
   grid-template-columns: 402px minmax(0, 1fr);
+  height: 100vh;
   height: 100dvh;
 }
 aside {
@@ -762,108 +763,487 @@ input[type='range'] {
     height: 32px;
   }
 }
-@media (max-width: 900px) {
-  .dock {
-    padding: 12px;
-    width: calc(100% - 24px);
-    bottom: 25px;
+.trip-panel {
+  display: contents;
+}
+.sheet-head,
+.map-insets,
+.risk-toggle,
+.forecast-settings,
+.hour {
+  display: none;
+}
+
+@media (width < 1024px) {
+  .dashboard {
+    --top: env(safe-area-inset-top, 0px);
+    --left: env(safe-area-inset-left, 0px);
+    --right: env(safe-area-inset-right, 0px);
+    --bottom: env(safe-area-inset-bottom, 0px);
+    --panel-width: clamp(310px, 39vw, 340px);
+    --sheet: 0px;
+    --map-left: 0px;
+    --map-bottom: var(--bottom);
+    position: relative;
+    grid-template-columns: var(--panel-width) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    overflow: clip;
+    isolation: isolate;
   }
-  .dock-bottom {
+  aside {
+    min-width: 0;
+    padding: var(--top) 0 var(--bottom) var(--left);
+    overscroll-behavior: contain;
+    container-type: inline-size;
+  }
+  header {
+    padding: 16px;
+  }
+  form,
+  .results {
+    padding-inline: 14px;
+  }
+  form {
+    padding-top: 10px;
+  }
+  .results,
+  .suggestions,
+  .corridors button {
+    overflow-wrap: anywhere;
+  }
+  .primary,
+  .presets button,
+  .text-link,
+  .suggestions button,
+  .segment button,
+  .corridors button {
+    min-height: 44px;
+  }
+  .field,
+  input[type='datetime-local'] {
+    height: 46px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .field input,
+  input[type='datetime-local'],
+  .dock select {
+    font-size: 16px;
+  }
+  .field button {
+    flex: 0 0 44px;
+    height: 44px;
+    margin-right: -11px;
+    display: grid;
+    place-items: center;
+  }
+  .suggestions {
+    max-height: min(230px, 32dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .presets {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  }
+  .segment:not(.modes) button {
+    white-space: nowrap;
+  }
+  .modes button {
+    line-height: 1.25;
+  }
+  .rule {
+    font-size: 11px;
+  }
+  .card {
+    padding: 12px;
+  }
+  .card > .flex,
+  .stats {
     flex-wrap: wrap;
     gap: 6px;
   }
-  .heat-toggle,
-  .dock select {
-    font-size: 11px;
-    padding: 5px;
-  }
-  .dock-bottom label {
-    gap: 5px;
-  }
-  .dock-bottom input {
-    width: 44px;
-  }
-}
-@media (max-width: 780px) {
-  .dashboard {
-    display: flex;
-    flex-direction: column;
-    height: auto;
-  }
-  .map-area {
-    height: max(560px, 72dvh);
-    order: 1;
-  }
-  aside {
-    display: contents;
-  }
-  header,
-  form,
-  .results {
-    background: white;
-  }
-  header {
-    padding: 14px 17px;
-  }
-  form {
-    padding-block: 15px;
-  }
-  .results {
-    order: 2;
-  }
-  .corridors {
-    margin-top: 15px;
-    padding: 12px 0 0;
-  }
   .corridors button {
-    padding: 6px 0;
+    font-size: 12px;
+    gap: 6px;
+    text-align: left;
   }
-  .field input,
-  input[type='datetime-local'] {
-    font-size: 16px;
+  @container (width < 335px) {
+    .presets {
+      grid-template-columns: repeat(2, 1fr);
+    }
+    .recommended {
+      order: 1;
+    }
+    .card > .flex {
+      row-gap: 5px;
+    }
+    .stats {
+      font-size: 11px;
+    }
   }
-  .forecast-head strong {
+
+  .map-area {
+    --controls-top: calc(10px + var(--top));
+    --map-floor: calc(var(--sheet) + var(--map-bottom));
+    --dock-floor: calc(var(--map-floor) + var(--credits, 44px) + 4px);
+    --map-width: calc(100% - var(--map-left) - var(--right) - 20px);
+  }
+  .map-insets {
+    display: block;
+    position: absolute;
+    pointer-events: none;
+    inset: calc(var(--controls-top) + 50px) var(--right) var(--dock-floor)
+      var(--map-left);
+    min-height: 1px;
+  }
+  .map-area .maplibregl-ctrl-bottom-right {
+    bottom: var(--map-floor);
+    right: var(--right);
+    max-width: calc(100% - var(--map-left) - var(--right));
+  }
+  .zoom {
+    display: flex;
+    top: var(--controls-top);
+    left: calc(10px + var(--map-left));
+  }
+  .zoom button,
+  .play,
+  .forecast-settings,
+  .speed {
+    width: 44px;
+    height: 44px;
+  }
+  .zoom button + button {
+    border-top: none;
+    border-left: 1px solid var(--line);
+  }
+  .risk-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    top: var(--controls-top);
+    right: calc(10px + var(--right));
+    padding-inline: 13px;
+    height: 46px;
+    font-weight: 620;
     font-size: 13px;
   }
-  .forecast-head {
-    gap: 6px;
+  .risk-toggle[aria-expanded='true'],
+  .forecast-settings[aria-expanded='true'] {
+    color: var(--teal);
+    background: #eaf7f4;
   }
-  .forecast-head time {
-    font-size: 11px;
+  .legend {
+    display: none;
+    top: calc(var(--controls-top) + 54px);
+    right: calc(10px + var(--right));
+    min-width: 0;
+    width: min(340px, var(--map-width));
+    max-width: none;
+    max-height: calc(100% - var(--dock-floor) - var(--controls-top) - 122px);
+    overflow: auto;
+    padding: 12px;
+    gap: 4px 12px;
+    font-size: 12px;
+  }
+  [data-panel='legend'] .legend {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .legend h3 {
+    display: none;
+  }
+  .legend footer {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 8px;
+    padding-top: 8px;
+    margin-top: 5px;
+  }
+  .legend .gradient {
+    flex: 1;
+    margin: 0;
+  }
+  .map-area:not(:has(.dock)) .legend {
+    max-height: calc(100% - var(--dock-floor) - var(--controls-top) - 56px);
   }
   .dock {
-    bottom: 36px;
+    bottom: var(--dock-floor);
+    left: calc((100% + var(--map-left) - var(--right)) / 2);
+    width: min(500px, var(--map-width));
+    padding: 7px;
+    max-height: calc(100% - var(--dock-floor) - var(--controls-top) - 58px);
+    overflow: auto;
   }
-  .map-area:has(.maplibregl-popup) .dock {
-    visibility: hidden;
+  .playback {
+    gap: 8px;
+    margin: 0;
   }
-}
-@media (max-width: 440px) {
-  .dock-bottom label {
-    width: 100%;
-    margin-top: 4px;
+  .playback input {
+    height: 44px;
+    background-size: 100% 5px !important;
+    background-position: center !important;
+    background-repeat: no-repeat !important;
   }
-  .dock-bottom input {
-    flex: 1;
+  .hour {
+    display: block;
+    font-size: 13px;
+    color: var(--teal);
+  }
+  .forecast-settings {
+    display: grid;
+    place-items: center;
+    border-radius: 9px;
+  }
+  .speed,
+  .dock-bottom,
+  .forecast-head {
+    display: none;
+  }
+  [data-panel='forecast'] .forecast-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 5px 10px;
+    font-size: 13px;
+  }
+  .forecast-head b {
+    display: none;
+  }
+  [data-panel='forecast'] .speed {
+    display: block;
+  }
+  [data-panel='forecast'] .dock-bottom {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 9px 3px 0;
+    margin-top: 8px;
+  }
+  .heat-toggle,
+  .dock select {
+    height: 44px;
+    padding-inline: 7px;
   }
   .dock select {
     flex: 1;
+    min-width: 144px;
   }
-  .recommended {
-    font-size: 9px;
-    padding-inline: 4px;
+  .dock-bottom label {
+    width: 100%;
+    font-size: 12px;
   }
-  .card {
-    padding: 12px 9px;
+  .dock-bottom input {
+    flex: 1;
+    height: 44px;
   }
-  .presets button {
-    font-size: 10.5px;
+
+  /* MapLibre anchors against the full canvas, including the covered portion.
+     Keep the detail card inside the actually visible map on small screens. */
+  .map-canvas .maplibregl-popup {
+    width: min(260px, 85vw, var(--map-width));
+    top: calc((100% - var(--dock-floor) + var(--controls-top)) / 2);
+    left: calc((100% + var(--map-left) - var(--right)) / 2);
+    transform: translate(-50%, -50%) !important;
+    max-height: calc(100% - var(--dock-floor) - var(--controls-top) - 122px);
   }
-  .modes button {
-    font-size: 11px;
+  .maplibregl-popup .maplibregl-popup-tip {
+    display: none;
   }
-  .results,
+  .map-canvas .maplibregl-popup-content {
+    width: 100%;
+    overflow: auto;
+    min-height: 0;
+  }
+  .map-canvas .maplibregl-popup-close-button {
+    width: 44px;
+    height: 44px;
+  }
+  .details {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .details h3 {
+    padding-right: 24px;
+  }
+  .details dd {
+    text-align: right;
+  }
+}
+
+@media (width < 768px) and (not (horizontal-viewport-segments: 2)) {
+  .dashboard {
+    --map-left: var(--left);
+    --map-bottom: 0px;
+    --handle: 72px;
+    --screen: 100vh;
+    --sheet-max: calc(var(--screen) - var(--top) - 16px);
+    --sheet: calc(var(--handle) + var(--bottom));
+    display: block;
+  }
+  @supports (height: 100dvh) {
+    .dashboard {
+      --screen: 100dvh;
+    }
+  }
+  .dashboard[data-sheet='mid'] {
+    --sheet: calc(var(--screen) * 0.51);
+  }
+  .dashboard[data-sheet='full'] {
+    --sheet: var(--sheet-max);
+  }
+  .map-area {
+    height: 100%;
+  }
+  .trip-panel {
+    display: flex;
+    flex-direction: column;
+    position: absolute;
+    inset: calc(var(--top) + 16px) 0 auto;
+    height: var(--sheet-max);
+    transform: translateY(calc(100% - var(--sheet)));
+    transition: transform 230ms ease-out;
+    z-index: 2;
+    background: white;
+    border-radius: 20px 20px 0 0;
+    box-shadow: 0 -4px 20px #18364c1c;
+    overflow: hidden;
+  }
+  .sheet-head {
+    display: flex;
+    height: var(--handle);
+    flex-shrink: 0;
+    align-items: center;
+    position: relative;
+    padding: 8px calc(12px + var(--right)) 0 calc(18px + var(--left));
+    border-bottom: 1px solid #e4e9ed;
+    touch-action: none;
+    user-select: none;
+    cursor: grab;
+  }
+  .sheet-head::before {
+    content: '';
+    position: absolute;
+    top: 7px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 36px;
+    height: 4px;
+    background: #cad4dd;
+    border-radius: 4px;
+  }
+  .sheet-head button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    min-height: 44px;
+  }
+  .sheet-head .sheet-title {
+    text-align: left;
+    min-width: 0;
+    flex: 1;
+    justify-content: space-between;
+    height: 100%;
+  }
+  .sheet-title .brand-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    flex: none;
+    margin-right: 10px;
+  }
+  .sheet-title .brand-icon svg {
+    width: 31px;
+  }
+  .sheet-title span {
+    min-width: 0;
+    flex: 1;
+  }
+  .sheet-title small {
+    color: var(--teal);
+    font-weight: 600;
+  }
+  [data-unsafe='true'] .sheet-title small {
+    color: #9f211e;
+  }
+  .sheet-title strong {
+    display: block;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    font-size: 17px;
+    letter-spacing: -0.03em;
+  }
+  .sheet-title > svg {
+    margin-inline: 12px;
+  }
+  aside {
+    box-shadow: none;
+    height: calc(var(--sheet) - var(--handle));
+    padding: 0 var(--right) var(--bottom) var(--left);
+  }
+  [data-sheet='peek'] aside {
+    visibility: hidden;
+  }
+  header,
+  form .section-title h2 {
+    display: none;
+  }
   form {
-    padding-inline: 14px;
+    padding: 0 16px 0;
+  }
+  form .section-title {
+    float: right;
+    position: relative;
+    z-index: 1;
+  }
+  form .section-title button {
+    margin-top: -3px;
+  }
+  .summary {
+    padding-top: 12px;
+  }
+  .summary h2 {
+    display: none;
+  }
+  .summary button {
+    margin-top: -9px;
+  }
+  .corridors {
+    margin-top: 16px;
+  }
+  .dashboard:not([data-sheet='peek']) .dock,
+  [data-sheet='full'] .map-area > .pane,
+  [data-sheet='full'] .maplibregl-popup {
+    display: none;
+  }
+  [data-sheet='mid'] .legend {
+    max-height: calc(100% - var(--dock-floor) - var(--controls-top) - 56px);
+  }
+  [data-sheet='mid'] .map-canvas .maplibregl-popup {
+    top: calc((100% - var(--dock-floor) + var(--controls-top) + 50px) / 2);
+    max-height: calc(100% - var(--dock-floor) - var(--controls-top) - 56px);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .trip-panel {
+      transition: none;
+    }
+  }
+}
+
+@media (horizontal-viewport-segments: 2) and (width < 1024px) {
+  .dashboard {
+    /* Segment indices are column, row. The right pane starts at (1, 0). */
+    --panel-width: env(viewport-segment-width 0 0, 50vw);
+    --second-pane: env(viewport-segment-left 1 0, var(--panel-width));
+    grid-template-columns: var(--panel-width) calc(
+        var(--second-pane) - var(--panel-width)
+      ) minmax(0, 1fr);
+  }
+  .map-area {
+    grid-column: 3;
   }
 }

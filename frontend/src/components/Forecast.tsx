@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react'
-import { Eye, EyeOff, Pause, Play } from 'lucide-react'
+import {
+  Eye,
+  EyeOff,
+  Layers,
+  Pause,
+  Play,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react'
 import type { Map as GLMap } from 'maplibre-gl'
 import type { HeatmapData } from '../types/routing'
 import { colors, evaluate, labels } from '../utils/risk'
@@ -9,31 +17,48 @@ import { heatLayers, update } from '../map/layers'
 const metrics = ['Combined Risk', 'Wind (mph)', 'Rain (in/hr)', 'Snow (in/hr)']
 const maximum = ['4', '55 mph', '1 in/hr', '3 in/hr']
 
+type Controls = {
+  panel: 'legend' | 'forecast' | null
+  toggle: (panel: 'legend' | 'forecast') => void
+}
+
 export function Legend({
   metric = 0,
   visible = false,
-}: {
+  panel,
+  toggle,
+}: Controls & {
   metric?: number
   visible?: boolean
 }) {
   return (
-    <section className="legend pane">
-      <h3>Route risk</h3>
-      {labels.map((label, i) => (
-        <div key={label}>
-          <i style={{ background: colors[i] }} />
-          {label}
-        </div>
-      ))}
-      {visible && (
-        <footer>
-          <b>{metrics[metric]}</b>
-          <div className="gradient" />
-          <span>0</span>
-          <span className="float-right">{maximum[metric]}</span>
-        </footer>
-      )}
-    </section>
+    <>
+      <button
+        className="risk-toggle pane"
+        aria-expanded={panel === 'legend'}
+        aria-controls="route-legend"
+        onClick={() => toggle('legend')}
+      >
+        {panel === 'legend' ? <X size={16} /> : <Layers size={16} />} Risk
+      </button>
+      <section id="route-legend" className="legend pane">
+        <h3>Route risk</h3>
+        {labels.map((label, i) => (
+          <div key={label}>
+            <i style={{ background: colors[i] }} />
+            {label}
+          </div>
+        ))}
+        {visible && (
+          <footer>
+            <b>{metrics[metric]}</b>
+            <div className="gradient" />
+            <span>0</span>
+            <span className="float-right">{maximum[metric]}</span>
+          </footer>
+        )}
+      </section>
+    </>
   )
 }
 
@@ -41,7 +66,9 @@ export function Forecast({
   map,
   data,
   weight,
-}: {
+  panel,
+  toggle,
+}: Controls & {
   map: GLMap
   data: HeatmapData
   weight: number
@@ -90,7 +117,7 @@ export function Forecast({
   }, [visible, opacity, map])
   return (
     <>
-      <Legend metric={metric} visible={visible} />
+      <Legend metric={metric} visible={visible} panel={panel} toggle={toggle} />
       <section className="dock pane" aria-label="Forecast playback">
         <div className="forecast-head">
           <strong>48-hour forecast</strong>
@@ -132,6 +159,19 @@ export function Forecast({
             aria-label="Playback speed"
           >
             {fast ? '2x' : '1x'}
+          </button>
+          <b className="hour">+{hour}h</b>
+          <button
+            className="forecast-settings"
+            aria-label="Forecast settings"
+            aria-expanded={panel === 'forecast'}
+            onClick={() => toggle('forecast')}
+          >
+            {panel === 'forecast' ? (
+              <X size={19} />
+            ) : (
+              <SlidersHorizontal size={19} />
+            )}
           </button>
         </div>
         <div className="dock-bottom">

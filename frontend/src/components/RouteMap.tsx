@@ -22,6 +22,7 @@ import { Badge } from './Results'
 import { Forecast, Legend } from './Forecast'
 
 interface Props {
+  sheet: 'peek' | 'mid' | 'full'
   routes?: RouteOption[]
   heatmap?: HeatmapData
   selected: string
@@ -49,6 +50,30 @@ function fit(
   const area = map.getContainer().parentElement!
   const legend = area.querySelector<HTMLElement>('.legend')
   const dock = area.querySelector<HTMLElement>('.dock')
+  const safe = area.querySelector<HTMLElement>('.map-insets')
+  if (safe?.offsetHeight) {
+    const top = Math.max(
+      safe.offsetTop,
+      legend ? legend.offsetTop + legend.offsetHeight : 0,
+    )
+    const bottom = dock?.offsetHeight
+      ? dock.offsetTop
+      : safe.offsetTop + safe.offsetHeight
+    // A full sheet leaves no usable map. Fit on the next snap instead.
+    if (bottom - top < 72) return
+    const side = Math.min(safe.offsetWidth * 0.24, 90)
+    map.fitBounds(bounds, {
+      padding: {
+        top: top + 35,
+        bottom: h - bottom + 25,
+        left: safe.offsetLeft + side,
+        right: w - safe.offsetLeft - safe.offsetWidth + side,
+      },
+      duration,
+      maxZoom: 11,
+    })
+    return
+  }
   const compact = window.matchMedia(
     '(max-width:980px),(max-height:635px)',
   ).matches
@@ -105,6 +130,14 @@ export default function RouteMap(props: Props) {
   const current = useRef(props)
   const [map, setMap] = useState<GLMap>()
   const [notice, setNotice] = useState('')
+  const [panel, setPanel] = useState<'legend' | 'forecast' | null>(null)
+  const controls = {
+    panel,
+    toggle: (name: 'legend' | 'forecast') => {
+      popup?.instance.remove()
+      setPanel(panel === name ? null : name)
+    },
+  }
   const [popup, setPopup] = useState<{
     route: string
     index: number
@@ -152,12 +185,35 @@ export default function RouteMap(props: Props) {
           setMap(instance)
         })
         instance.on('remove', () => clearTimeout(timer))
-        const resize = new ResizeObserver(() => {
-          instance.resize()
-          if (instance.getLayer('heat')) fit(instance, current.current, 0)
+        const canvas = instance.getContainer()
+        const credits = canvas.querySelector<HTMLElement>(
+          '.maplibregl-ctrl-bottom-right',
+        )
+        let settle: ReturnType<typeof setTimeout>
+        const resize = new ResizeObserver((entries) => {
+          if (credits) {
+            canvas.parentElement?.style.setProperty(
+              '--credits',
+              credits.offsetHeight + 'px',
+            )
+          }
+          if (
+            !entries.some((entry) => entry.target === canvas) &&
+            !window.matchMedia('(width < 1024px)').matches
+          )
+            return
+          clearTimeout(settle)
+          settle = setTimeout(() => {
+            instance.resize()
+            if (instance.getLayer('heat')) fit(instance, current.current, 0)
+          }, 100)
         })
-        resize.observe(root.current!)
-        instance.on('remove', () => resize.disconnect())
+        resize.observe(canvas)
+        if (credits) resize.observe(credits)
+        instance.on('remove', () => {
+          clearTimeout(settle)
+          resize.disconnect()
+        })
       } catch {
         setNotice(
           'Map unavailable. Enable WebGL in your browser to view routes.',
@@ -169,6 +225,25 @@ export default function RouteMap(props: Props) {
       gl?.remove()
     }
   }, [])
+  useEffect(() => {
+    if (!panel) return
+    const dismiss = (event: PointerEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== 'Escape') return
+      } else if (
+        event.target instanceof Element &&
+        event.target.closest('.dock,.legend,.risk-toggle')
+      )
+        return
+      setPanel(null)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('keydown', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('keydown', dismiss)
+    }
+  }, [panel])
   useEffect(() => {
     if (!map) return
     const click = (e: MapMouseEvent) => {
@@ -224,6 +299,11 @@ export default function RouteMap(props: Props) {
     endpoints(map, [origin, destination], !heatmap)
     fit(map, current.current, heatmap ? 750 : 0)
   }, [map, heatmap, origin, destination])
+  useEffect(() => {
+    if (!map || !window.matchMedia('(width < 1024px)').matches) return
+    const frame = requestAnimationFrame(() => fit(map, current.current, 250))
+    return () => cancelAnimationFrame(frame)
+  }, [map, props.sheet, panel])
   useLayoutEffect(() => {
     if (
       popup &&
@@ -235,8 +315,9 @@ export default function RouteMap(props: Props) {
   const point =
     popup && popup.analysis === heatmap && route?.checkpoints[popup.index]
   return (
-    <section className="map-area" aria-label="Route map">
+    <section className="map-area" aria-label="Route map" data-panel={panel}>
       <div ref={root} className="map-canvas" />
+      <div className="map-insets" aria-hidden="true" />
       {notice && (
         <p role="alert" className="map-error">
           {notice}
@@ -256,9 +337,9 @@ export default function RouteMap(props: Props) {
         </div>
       )}
       {map && heatmap ? (
-        <Forecast map={map} data={heatmap} weight={weight} />
+        <Forecast map={map} data={heatmap} weight={weight} {...controls} />
       ) : (
-        <Legend />
+        <Legend {...controls} />
       )}
       {popup &&
         point &&
