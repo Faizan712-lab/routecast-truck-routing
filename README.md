@@ -1,97 +1,95 @@
-# Routecast — Weather-Aware Truck Routing
+# Routecast
 
-**Live App URL** — [INSERT LIVE URL]
+Standard maps often pick the fastest route. For a heavy truck, that route can put the driver in high winds or heavy snow at the wrong time.
+Routecast estimates when the truck will reach each checkpoint, looks up the forecast for that hour, and ranks up to three routes by weather risk.
 
-**Loom Walkthrough URL** — [INSERT LOOM URL]
+[Live app](https://routecast-truck-routing.vercel.app) · [Walkthrough video](https://youtu.be/YXD965o_Bm0) · [Repo](https://github.com/Faizan712-lab/routecast-truck-routing)
 
-Routecast compares up to three driving routes using the weather expected when the truck reaches each checkpoint. Dispatchers can change the load, inspect the deciding risk factor and replay 48 hours of corridor weather.
+## Try it
 
-## Review in one minute
+1. Leave Denver to Omaha selected and choose **Simulated Storm (Demo)**.
+2. Click **Analyze routes**. Switch the load from 30,000 to 32,000 to 42,000 lb and watch the ranking change.
+3. Select a checkpoint to see its ETA, forecast, and the reason for its risk level.
 
-1. Leave **Denver, CO → Omaha, NE** and **25 mi** selected. Choose **Simulated Storm (Demo)** and click **Analyze routes**.
-2. Compare **30,000**, **32,000** and **42,000 lb**. Watch the recommendation and risk-mile bars update without a new request.
-3. Click a checkpoint for its local and UTC ETA, forecast and escalation reason. Play the heatmap, then switch to **Live Weather** for current forecasts.
+The demo uses real roads and simulated weather. It still needs a connection to a routing provider.
+For **Live Weather**, Routecast uses OSRM by default and gets hourly forecasts from Open-Meteo.
+Choose 10, 25, or 50 miles between checkpoints. Smaller intervals give more detail and require more forecast locations.
 
-## Architecture
+The heatmap shows the whole corridor at one hour, while the ranking uses each checkpoint's ETA.
+The browser gets all 48 frames with the analysis, so playing or scrubbing the timeline makes no extra API calls.
 
-```text
-React + TypeScript + MapLibre GL JS
-  |
-  +-- GET  /api/geocode/ --------> Django DRF --> Photon
-  |                                               +-- Nominatim (optional)
-  +-- POST /api/routes/analyze/ -> Django DRF
-                                    |
-                                    v
-                             Mapbox / OSRM
-                                    |
-                             Distance + ETA sampler
-                                    |
-                             Open-Meteo batched client
-                             or simulated storm
-                                    |
-                             Python risk engine
-                                    |
-                             Ranked routes + 48 frames
-```
+On desktop and wider tablets, the route cards sit beside the map. Phones and narrow foldable screens use a bottom sheet.
+It collapses after analysis. Tap the trip title to reopen the cards or edit the trip.
 
-[Backend services](backend/routing/services/) own provider calls, sampling and scoring. The [TypeScript risk engine](frontend/src/utils/risk.ts) reuses the returned weather for instant load changes.
+## How it works
 
-## Risk & recommendation rules
+The React and TypeScript frontend runs on Vercel. MapLibre GL JS draws the routes, checkpoints, and heatmap.
+The Django REST Framework API runs on Railway. `POST /api/routes/analyze/` goes through [analysis.py](backend/routing/services/analysis.py).
 
-Routes use Mapbox when a token is available and fall back to OSRM. Routecast tries shifted waypoints and rejects U-turns and retraced loops. A second pass allows up to 85% shared geometry when alternatives diverge by at least 15 miles. If only one or two routes qualify, the sidebar explains the limit. Disconnected endpoints return HTTP 422.
+The main steps live in [backend/routing/services/](backend/routing/services/).
 
-Checkpoints use 10, 25 or 50 mile spacing plus the destination. ETAs use step timing when available and proportional travel time otherwise. The nearest forecast hour supplies wind, liquid rain (`rain + showers`) and snowfall. Units are normalized before scoring.
+| File | Responsibility |
+| --- | --- |
+| `directions.py` | Requests driving routes, filters retraced detours, and checks that alternatives are distinct. |
+| `sampler.py` | Places checkpoints and estimates arrival times from driving steps, falling back to distance when step timing is missing. |
+| `weather.py` | Batches forecast requests, adds rain and showers, converts units, and picks the nearest forecast hour. |
+| `risk_engine.py` | Scores wind, rain, and snow, then totals the miles in each risk level and ranks the routes. |
 
-| Level | Wind (mph) | Liquid rain (in/hr) | Snow (in/hr) |
-|---|---:|---:|---:|
-| 0 Low | < 25 | < 0.10 | < 0.5 |
-| 1 Moderate | 25 to < 35 | 0.10 to 0.25 | 0.5 to 1 |
-| 2 High | 35 to < 45 | > 0.25 to 0.50 | > 1 to 2 |
-| 3 Severe | 45 to < 55 | > 0.50 to 1 | > 2 to 3 |
-| 4 No Travel | ≥ 55 | > 1 | > 3 |
+The checkpoint score is the highest of the three hazards. Two load thresholds affect wind risk.
 
-Values stay continuous. Unmarked endpoints are inclusive. Apply one wind escalation before taking the highest of the three hazard levels.
+- Above 30,000 lb, wind risk reaches No Travel at 45 mph instead of 55 mph.
+- Above 40,000 lb, wind risk reaches Severe at 35 mph instead of 45 mph.
 
-- **Over 30,000 lb** and 45 to < 55 mph becomes No Travel.
-- **Over 40,000 lb** and 35 to < 45 mph becomes Severe.
+The route with fewer No Travel miles wins. Ties go to fewer Severe miles, fewer High miles, lower distance-weighted average risk, then shorter drive time.
+If every route has No Travel miles, the app still shows the ranking and warns against travel.
 
-Rank ascending by **No Travel miles**, Severe miles, High miles, distance-weighted average risk rounded to four decimals, then duration. Fewer No Travel miles always wins, even against a faster route with fewer Severe miles. If every route has No Travel mileage, the app still ranks them and displays **Do not travel**.
+Changing the load reruns the scoring in [risk.ts](frontend/src/utils/risk.ts) using the weather already in the browser.
+That keeps the controls quick, but changes to the scoring rules need to stay in sync across Python and TypeScript.
 
-## Heatmap performance
+## Routing limits
 
-Up to 80 grid points cover the shared route corridor. In live mode, Open-Meteo returns hourly series for up to 50 locations per call, so the grid needs only **1–2 batches** on a cold cache. Checkpoint forecasts are batched separately.
+A city search can return a point on the wrong side of a one-way junction. In Mumbai, OSRM can start a route with a U-turn.
+`directions.py` tries nearby roads with at most four route retries, a six-second timeout per operation, and a shared 15-second retry budget.
+If no clean route survives, it can keep a short reversal confined to an endpoint. Disconnected trips such as New York to Delhi fail fast with HTTP 422.
 
-The response includes parallel arrays for offsets +0h through +47h. Scrubbing updates the existing GeoJSON source with `setData()` and makes **zero forecast requests**. MapLibre renders GPU heatmap layers beneath the routes and checkpoint circles. Separate tiers keep overlapping cells from exaggerating risk.
+The app uses general driving directions. It doesn't check truck clearances, weight limits, or road closures.
 
 ## Run locally
 
-Use Python 3.12 and Node.js 22.18+ with npm. Open two terminals at the repository root. The setup commands below assume a fresh clone. Keep any existing local environment files.
+Use Python 3.12 and Node.js 22.x (22.13 or newer) with npm.
+Open two terminals at the repository root. The commands assume a fresh clone. Keep any existing `.env` files.
 
-### Backend · PowerShell
+### Terminal 1 — Django
+
+On Windows, use PowerShell with Python 3.12 on your PATH.
 
 ```powershell
 cd backend
-py -3.12 -m venv .venv
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt ruff==0.17.8
 Copy-Item .env.example .env
-python manage.py migrate
-python manage.py runserver
 ```
 
-### Backend · Bash
+On macOS or Linux, use Bash.
 
 ```bash
 cd backend
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt ruff==0.17.8
 cp .env.example .env
+```
+
+Then run these commands in the same terminal.
+
+```sh
+python -m pip install -r requirements.txt
 python manage.py migrate
 python manage.py runserver
 ```
 
-### Frontend · PowerShell or Bash
+[Check the API](http://localhost:8000/api/health/). It should return `{"status":"ok"}`.
+
+### Terminal 2 — Vite
 
 ```sh
 cd frontend
@@ -99,52 +97,31 @@ npm ci
 npm run dev
 ```
 
-Open [localhost:5173](http://localhost:5173). The client defaults to [localhost:8000](http://localhost:8000/api/health/). No API key is required.
+Open [localhost:5173](http://localhost:5173). No API key is required for the default setup.
 
-### Verification
+### Configuration
 
-From `backend/` with the virtual environment active, run the test suite and checks.
+- [backend/.env.example](backend/.env.example) sets `DEBUG=True` for local use. With debug off, set `DJANGO_SECRET_KEY` or `SECRET_KEY`.
+- Set `MAPBOX_ACCESS_TOKEN` only if you want to try Mapbox first. Place search uses Photon, with `NOMINATIM_SEARCH_URL` as an optional fallback.
+- The frontend defaults to `http://localhost:8000`. To change it, set `VITE_API_BASE_URL` in `frontend/.env` to the API origin without `/api`.
+- If Vite runs on a different port, update `CORS_ALLOWED_ORIGINS` and `CSRF_TRUSTED_ORIGINS` in `backend/.env` to match.
+
+## Checks
+
+Stop the servers with Ctrl+C and reuse the same terminals. The last local run passed all 138 pytest tests.
+
+From `backend/` with the virtual environment active, run
 
 ```sh
 python manage.py check
-pytest -v
-ruff check config routing manage.py
+python -m pytest -v
 ```
 
-From `frontend/` run the production checks.
+From `frontend/`, run
 
 ```sh
 npm run lint
-npx tsc --noEmit
 npm run build
 ```
 
-## Deploy
-
-### Railway · backend
-
-Set the service root to `/backend`. Use the [Procfile](backend/Procfile) for startup and `python manage.py collectstatic --noinput` as the build command. Generate a public domain and set the health check to `/api/health/`. Set the following service variables, replacing both example domains.
-
-| Variable | Value |
-|---|---|
-| `DEBUG` | `False` |
-| `DJANGO_SECRET_KEY` | A unique, persistent secret stored only in Railway. `SECRET_KEY` is also accepted. |
-| `ALLOWED_HOSTS` | `your-api.up.railway.app,healthcheck.railway.app` |
-| `CORS_ALLOWED_ORIGINS` | `https://your-app.vercel.app` |
-| `CSRF_TRUSTED_ORIGINS` | `https://your-app.vercel.app` |
-| `MAPBOX_ACCESS_TOKEN` | Optional server-side token |
-| `NOMINATIM_SEARCH_URL` | Optional search endpoint that permits autocomplete |
-
-Use comma-separated hostnames without schemes for hosts and full origins without trailing slashes for CORS and CSRF. Generate the secret locally with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. Production trusts the HTTPS header from the reverse proxy.
-
-### Vercel · frontend
-
-Set the project root to `frontend`, select Vite, build with `npm run build` and publish `dist`. Set `VITE_API_BASE_URL` to `https://your-api.up.railway.app` without an `/api` suffix. Redeploy after changing this build-time value. Add the final Vercel origin to both Railway origin lists.
-
-Verify the public health endpoint returns `{"status":"ok"}`, then run a live analysis from the deployed frontend.
-
-## Scope & tradeoffs
-
-- **16-hour scope.** Per-worker Django `LocMemCache` and a prefetched grid keep operations simple. Workers can repeat provider calls. The grid trades spatial detail for fast playback without a dedicated tile server.
-- **Forecast limits.** Times beyond the seven-day window use the closest available hour and show a notice. Simulated Storm uses real route geometry and synthetic weather so reviewers can exercise both load boundaries on any day.
-- **Routing limits.** The providers use driving profiles. Dispatchers still need to check truck-specific clearances, road restrictions and official closures.
+The build runs the TypeScript compiler before Vite bundles the app.
